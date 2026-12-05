@@ -66,10 +66,12 @@ export async function main(args = process.argv.slice(2)) {
   }
   const check = checkModels(plan, cfg.modelsDir, cfg.sdRoot);
   for (const line of check.lines) console.log(line);
-  const hfBin = resolveHfBin(cfg.rootDir) ?? "hf";
-  for (const f of plan) {
-    const cmd = hfCommand(f, cfg.modelsDir, hfBin);
-    if (cmd) console.log(`manual download (approval required before replacing existing files): ${cmd}`);
+  if (check.missing.length) {
+    const hfBin = resolveHfBin(cfg.rootDir) ?? "hf";
+    for (const f of check.missing) {
+      const cmd = hfCommand(f, cfg.modelsDir, hfBin);
+      if (cmd) console.log(`manual download: ${cmd}`);
+    }
   }
   if (!check.ok) process.exitCode = 1;
   else if (service) {

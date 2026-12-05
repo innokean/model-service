@@ -7,7 +7,9 @@ import type { ModelRef, ResolvedFile } from "./types.ts";
 export const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
 
 const envFile = join(repoRoot, ".env");
-if (existsSync(envFile)) loadEnvFile(envFile);
+if (!process.env.NODE_TEST_CONTEXT && process.env.MODEL_SERVICE_NO_DOTENV !== "1" && existsSync(envFile)) {
+  loadEnvFile(envFile);
+}
 
 /** Empty settings are errors, not accidental cwd paths or silently ignored overrides. */
 export function setting(name: string, fallback: string): string {

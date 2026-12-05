@@ -35,18 +35,37 @@ describe("models planner & checker", () => {
       }));
 
       // Missing initially
-      assert.equal(checkModels(plan, modelsDir, sdRoot).ok, false);
+      const init = checkModels(plan, modelsDir, sdRoot);
+      assert.equal(init.ok, false);
+      assert.equal(init.missing.length, plan.length);
 
-      // Populate canonical files and hard links
-      for (const f of plan) {
+      // Populate canonical files and hard links; write HF metadata on the first file only
+      const fakeSha = "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678";
+      for (let i = 0; i < plan.length; i++) {
+        const f = plan[i]!;
         mkdirSync(dirname(f.path), { recursive: true });
         writeFileSync(f.path, "weights");
+        if (i === 0 && f.repo && f.file) {
+          const meta = join(modelsDir, "hf", f.repo, ".cache/huggingface/download", `${f.file}.metadata`);
+          mkdirSync(dirname(meta), { recursive: true });
+          writeFileSync(meta, `${fakeSha}\netag123\n1700000000\n`);
+        }
         for (const l of f.links) {
           mkdirSync(dirname(l), { recursive: true });
           linkSync(f.path, l);
         }
       }
-      assert.equal(checkModels(plan, modelsDir, sdRoot).ok, true);
+      const present = checkModels(plan, modelsDir, sdRoot);
+      assert.equal(present.ok, true);
+      assert.equal(present.missing.length, 0);
+      assert.ok(present.lines.some((l) => l.includes(`present (hf commit ${fakeSha.slice(0, 12)})`)));
+      assert.ok(present.lines.some((l) => l.includes("present (untracked)")));
+
+      // Pinned revision mismatch must still fail and must NOT be treated as missing (never suggest overwriting)
+      const mismatched = checkModels([{ ...plan[0]!, revision: "0".repeat(40) }], modelsDir, sdRoot);
+      assert.equal(mismatched.ok, false);
+      assert.equal(mismatched.missing.length, 0);
+      assert.ok(mismatched.errors.some((e) => e.includes("revision conflict")));
 
       // Replace one link with a separate copy (stale inode) -> must fail
       const targetLink = plan[0]!.links[0]!;

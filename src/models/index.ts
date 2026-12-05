@@ -158,41 +158,48 @@ export function sameFile(a: string, b: string): boolean {
   }
 }
 
-/** HF records a resolved commit, not proof of file contents or of a mutable tag's current target. */
+/** Read HF download metadata commit hash when present; enforces exact match if a 40-char revision is pinned. */
 function provenance(f: ResolvedFile, modelsDirPath: string): string {
-  if (f.repo && f.revision && /^[a-f0-9]{40}$/i.test(f.revision)) {
-    let recorded: string | undefined;
-    try {
-      recorded = readFileSync(join(modelsDirPath, "hf", f.repo, ".cache/huggingface/download", `${f.file}.metadata`), "utf8").split("\n")[0];
-    } catch {
-      /* Manually reused files may have no readable HF metadata. */
-    }
-    if (recorded && /^[a-f0-9]{40}$/i.test(recorded)) {
-      if (recorded.toLowerCase() !== f.revision.toLowerCase()) {
-        throw new Error(
-          `revision conflict for ${f.path}: requested ${f.revision}, recorded ${recorded}; inspect and obtain approval before manual replacement`,
-        );
-      }
-      return `recorded revision ${recorded}, contents unverified`;
-    }
+  if (!f.repo) return "local";
+  let recorded: string | undefined;
+  try {
+    recorded = readFileSync(join(modelsDirPath, "hf", f.repo, ".cache/huggingface/download", `${f.file}.metadata`), "utf8")
+      .split(/\r?\n/)[0]
+      ?.trim();
+  } catch {
+    /* Manually placed or reused files may have no HF metadata. */
   }
-  return "provenance unverified";
+  const hasRecordedSha = !!(recorded && /^[a-f0-9]{40}$/i.test(recorded));
+  const pinnedSha = !!(f.revision && /^[a-f0-9]{40}$/i.test(f.revision));
+  if (pinnedSha && hasRecordedSha && recorded!.toLowerCase() !== f.revision!.toLowerCase()) {
+    throw new Error(
+      `revision conflict for ${f.path}: requested ${f.revision}, recorded ${recorded}; inspect and obtain approval before manual replacement`,
+    );
+  }
+  if (hasRecordedSha) {
+    return pinnedSha ? `hf commit ${recorded!.slice(0, 12)}, pinned` : `hf commit ${recorded!.slice(0, 12)}`;
+  }
+  return "untracked";
 }
 
 export function checkModels(
   plan: Requirement[],
   modelsDirPath: string,
   sdRootPath = join(modelsDirPath, "derived/sdroot"),
-): { ok: boolean; lines: string[]; errors: string[] } {
+): { ok: boolean; lines: string[]; errors: string[]; missing: Requirement[] } {
   const lines: string[] = [];
   const errors: string[] = [];
+  const missing: Requirement[] = [];
   for (const f of plan) {
+    let filePresent = false;
     try {
       if (f.repo) safeDestination(modelsDirPath, f.path);
       accessSync(f.path, constants.R_OK);
       if (!statSync(f.path).isFile() || statSync(f.path).size === 0) throw new Error("not a nonempty file");
-      lines.push(`present, ${provenance(f, modelsDirPath)}: ${f.path} [${f.selections.join(", ")}]`);
+      filePresent = true;
+      lines.push(`present (${provenance(f, modelsDirPath)}): ${f.path} [${f.selections.join(", ")}]`);
     } catch (e) {
+      if (!filePresent) missing.push(f);
       const error = `unavailable: ${f.path} (${(e as Error).message})`;
       errors.push(error);
       lines.push(error);
@@ -209,7 +216,7 @@ export function checkModels(
       }
     }
   }
-  return { ok: errors.length === 0, lines, errors };
+  return { ok: errors.length === 0, lines, errors, missing };
 }
 
 export function downloadArgs(f: ResolvedFile, files: string[], localDir: string): string[] {

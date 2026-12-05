@@ -14,6 +14,11 @@ import { LocalEngineManager } from "./manager.ts";
 import type { GpuProbe } from "./nvidia.ts";
 import { SdClient } from "./sd.ts";
 
+// Never let ambient shell overrides hijack fake-engine subprocess tests into launching real GPU servers.
+for (const k of Object.keys(process.env)) {
+  if (k === "LLAMA_SERVER_BIN" || k === "SD_SERVER_BIN" || k.startsWith("MODEL_SERVICE_")) delete process.env[k];
+}
+
 const fakeProbe: GpuProbe = {
   snapshot: async () => new Map([["GPU-0", { uuid: "GPU-0", usedMiB: 100, totalMiB: 24576, apps: [] }]]),
 };
