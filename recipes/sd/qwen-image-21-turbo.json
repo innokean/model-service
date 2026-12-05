@@ -16,7 +16,7 @@
     }
   },
   "limits": {
-    "maxPixels": 1048576,
+    "maxPixels": 4194304,
     "maxInputImages": 10
   },
   "modes": ["generate"],
