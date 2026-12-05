@@ -4,7 +4,9 @@ import type { Audio } from "./audio.ts";
 import { SHA, type Blobs } from "./blobs.ts";
 import { advertisedContext } from "./config/loader.ts";
 import type { EnabledCli, EnabledHttp, EnabledLlama, EnabledLlamaRouterModel, EnabledSdRecipe, ResolvedConfig } from "./config/types.ts";
+import { apiIndex, openApiSpec } from "./discovery.ts";
 import { openAiError, type Gateway } from "./gateway.ts";
+import type { Images } from "./images.ts";
 import type { Log } from "./log.ts";
 import { RejectedError, type Scheduler } from "./scheduler/index.ts";
 import { TaskError, type Tasks } from "./tasks.ts";
@@ -88,6 +90,7 @@ export interface HttpDeps {
   scheduler: Scheduler;
   gateway: Gateway;
   audio: Audio;
+  images: Images;
   tasks: Tasks;
   blobs: Blobs;
   unavailable: Map<string, string>;
@@ -157,14 +160,21 @@ async function handle(d: HttpDeps, hosts: Set<string>, req: IncomingMessage, res
   }
 
   switch (route) {
+    case "GET /":
+    case "GET /api":
+      return json(200, apiIndex(d.cfg, d.unavailable));
+    case "GET /openapi.json":
+      return json(200, openApiSpec(d.cfg, d.unavailable));
     case "GET /v1/models": {
       const m = d.gateway.models() as { data: unknown[] };
-      return json(200, { ...m, data: [...m.data, ...d.audio.models()] });
+      return json(200, { ...m, data: [...m.data, ...d.images.models(), ...d.audio.models()] });
     }
     case "POST /v1/chat/completions":
       return d.gateway.chat(req, res, await readJson(req), client);
     case "POST /v1/embeddings":
       return d.gateway.embeddings(req, res, await readJson(req), client);
+    case "POST /v1/images/generations":
+      return d.images.generate(req, res, await readJson(req), client);
     case "POST /v1/audio/transcriptions":
       return d.audio.transcribe(req, res, url, client);
     case "POST /v1/audio/speech":

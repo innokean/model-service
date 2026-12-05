@@ -1,0 +1,386 @@
+import type { EnabledCli, EnabledHttp, EnabledSdRecipe, ResolvedConfig } from "./config/types.ts";
+
+/**
+ * Runtime self-description endpoints:
+ * - GET / and GET /api: compact agent/human discovery index with live routes, headers, and capabilities.
+ * - GET /openapi.json: OpenAPI 3.1.0 specification reflecting the active config's models, recipes, and upstreams.
+ */
+
+export function apiIndex(cfg: ResolvedConfig, unavailable: Map<string, string>) {
+  const why = (...keys: string[]) => keys.map((k) => unavailable.get(k)).find(Boolean) ?? null;
+  const enabled = Object.values(cfg.enabled);
+  const sdRecipes = enabled.filter((e): e is EnabledSdRecipe => e.adapter === "sd-recipe");
+  const cliRecipes = enabled.filter((e): e is EnabledCli => e.adapter === "cli");
+  const httpEntries = enabled.filter((e): e is EnabledHttp => e.adapter === "http");
+
+  const bindStatus = (table: Record<string, string>) =>
+    Object.entries(table).map(([id, target]) => {
+      const e = cfg.enabled[target];
+      const runtimeKey = e && "runtime" in e ? `runtime:${e.runtime}` : undefined;
+      const reason = runtimeKey ? why(target, runtimeKey) : why(target);
+      return { id, target, available: !reason, ...(reason ? { reason } : {}) };
+    });
+
+  return {
+    service: "model-service",
+    schemaVersion: cfg.schemaVersion,
+    discovery: {
+      index: "/api",
+      openapi: "/openapi.json",
+      models: "/v1/models",
+      registry: "/api/registry",
+      status: "/api/status",
+    },
+    exclusivity: {
+      mode: cfg.policy.exclusivity.mode,
+      idleReleaseMs: cfg.policy.exclusivity.idleReleaseMs,
+      clientHeader: "X-Client-Id",
+      notes:
+        "In single-client mode, requests without X-Client-Id are identified by User-Agent. Set X-Client-Id consistently across related tools/subprocesses to share a session, or call POST /api/client/release when done.",
+    },
+    capabilities: {
+      openai: {
+        chat: bindStatus(cfg.endpoints.openai.chat),
+        embeddings: bindStatus(cfg.endpoints.openai.embeddings),
+        images: bindStatus(cfg.endpoints.openai.images),
+        stt: bindStatus(cfg.endpoints.openai.stt),
+        tts: bindStatus(cfg.endpoints.openai.tts),
+      },
+      sdRecipes: sdRecipes.map((r) => ({
+        id: r.id,
+        modes: r.modes,
+        maxPixels: r.limits.maxPixels,
+        maxInputImages: r.limits.maxInputImages,
+        available: !why(r.id, `runtime:${r.runtime}`),
+      })),
+      cliRecipes: cliRecipes.map((c) => ({
+        id: c.id,
+        inputs: c.inputs,
+        outputs: c.outputs,
+        available: !why(c.id),
+      })),
+      httpEngines: httpEntries.map((h) => ({
+        id: h.id,
+        protocols: h.protocols,
+        available: !why(h.id),
+      })),
+      upstream: Object.entries(cfg.endpoints.upstream).map(([name, target]) => ({
+        name,
+        prefix: `/upstream/${name}/*`,
+        target,
+      })),
+    },
+    routes: [
+      { method: "GET", path: "/api", summary: "This discovery index (also served at GET /)" },
+      { method: "GET", path: "/openapi.json", summary: "OpenAPI 3.1 schema for all routes and live model/recipe IDs" },
+      { method: "GET", path: "/api/status", summary: "Live scheduler, loaded engines, exclusivity owner, and active tasks" },
+      { method: "GET", path: "/api/registry", summary: "Detailed device, runtime, profile, recipe, audio, and limit metadata" },
+      { method: "GET", path: "/v1/models", summary: "OpenAI-compatible list of enabled chat, embedding, image, and audio models" },
+      { method: "POST", path: "/v1/chat/completions", summary: "OpenAI chat completions (streaming or JSON)" },
+      { method: "POST", path: "/v1/embeddings", summary: "OpenAI embeddings" },
+      {
+        method: "POST",
+        path: "/v1/images/generations",
+        summary: "OpenAI image generation (prompt, model?, n?, size?, response_format?: b64_json|url, seed?)",
+        headers: ["Idempotency-Key (optional)", "X-Client-Id (optional)"],
+      },
+      { method: "POST", path: "/v1/audio/transcriptions", summary: "OpenAI speech-to-text (multipart/form-data or raw WAV/MP3)" },
+      { method: "POST", path: "/v1/audio/speech", summary: "OpenAI text-to-speech (wav, pcm, pcm16; optional streaming)" },
+      {
+        method: "POST",
+        path: "/api/tasks",
+        summary: "Submit durable async sd (generate or edit) or cli task",
+        headers: ["X-Client-Id (required)"],
+      },
+      { method: "POST", path: "/api/tasks/check", summary: "Validate an sd or cli task payload without running it" },
+      { method: "GET", path: "/api/tasks/{id}", summary: "Inspect task state and result" },
+      { method: "GET", path: "/api/tasks/{id}/wait", summary: "Long-poll task completion (?timeoutMs=30000)" },
+      { method: "POST", path: "/api/tasks/{id}/cancel", summary: "Cancel a queued or running task" },
+      { method: "POST", path: "/api/tasks/{id}/ack", summary: "Delete a completed task record" },
+      { method: "PUT", path: "/api/blobs/{sha256}", summary: "Upload raw binary blob (application/octet-stream) addressed by sha256" },
+      { method: "GET", path: "/api/blobs/{sha256}", summary: "Download stored output or input blob (HEAD also supported)" },
+      { method: "POST", path: "/api/prewarm", summary: "Ask the scheduler to prewarm a runtime or entry ({\"target\": \"...\"})" },
+      { method: "POST", path: "/api/client/release", summary: "Release single-client exclusivity lock for the caller" },
+      ...Object.keys(cfg.endpoints.upstream).map((name) => ({
+        method: "*",
+        path: `/upstream/${name}/*`,
+        summary: `Scheduled native HTTP passthrough to "${name}"`,
+      })),
+    ],
+  };
+}
+
+export function openApiSpec(cfg: ResolvedConfig, _unavailable: Map<string, string>) {
+  const chatModels = Object.keys(cfg.endpoints.openai.chat);
+  const imageModels = Object.keys(cfg.endpoints.openai.images);
+  const sttModels = Object.keys(cfg.endpoints.openai.stt);
+  const ttsModels = Object.keys(cfg.endpoints.openai.tts);
+  const sdRecipes = Object.values(cfg.enabled)
+    .filter((e) => e.adapter === "sd-recipe")
+    .map((e) => e.id);
+  const cliRecipes = Object.values(cfg.enabled)
+    .filter((e) => e.adapter === "cli")
+    .map((e) => e.id);
+
+  const stringEnum = (vals: string[]) => (vals.length ? { type: "string", enum: vals } : { type: "string" });
+
+  return {
+    openapi: "3.1.0",
+    info: {
+      title: "model-service",
+      version: "0.1.0",
+      description:
+        "Single-user, single-host local AI resource manager exposing OpenAI-compatible APIs, durable sd/cli tasks, content-addressed blobs, and scheduled upstream passthrough.",
+    },
+    paths: {
+      "/api": {
+        get: { summary: "Compact API discovery index (also at GET /)", responses: { "200": { description: "JSON index" } } },
+      },
+      "/openapi.json": {
+        get: { summary: "This OpenAPI 3.1 document", responses: { "200": { description: "OpenAPI JSON" } } },
+      },
+      "/api/status": {
+        get: { summary: "Live scheduler, devices, exclusivity owner, and active task count", responses: { "200": { description: "Status JSON" } } },
+      },
+      "/api/registry": {
+        get: { summary: "Configured devices, runtimes, profiles, recipes, audio capabilities, and limits", responses: { "200": { description: "Registry JSON" } } },
+      },
+      "/v1/models": {
+        get: { summary: "List enabled OpenAI-compatible models across chat, embeddings, images, and audio", responses: { "200": { description: "Model list" } } },
+      },
+      "/v1/chat/completions": {
+        post: {
+          summary: "OpenAI chat completions",
+          requestBody: {
+            required: true,
+            content: {
+              "application/json": {
+                schema: {
+                  type: "object",
+                  required: ["messages"],
+                  properties: {
+                    model: stringEnum(chatModels),
+                    messages: { type: "array", items: { type: "object" } },
+                    stream: { type: "boolean" },
+                    tools: { type: "array", items: { type: "object" } },
+                  },
+                },
+              },
+            },
+          },
+          responses: { "200": { description: "Chat completion JSON or SSE stream" }, "503": { description: "Unavailable or resource_busy" } },
+        },
+      },
+      "/v1/embeddings": {
+        post: {
+          summary: "OpenAI embeddings",
+          requestBody: {
+            required: true,
+            content: { "application/json": { schema: { type: "object", required: ["input"], properties: { model: { type: "string" }, input: {} } } } },
+          },
+          responses: { "200": { description: "Embeddings JSON" } },
+        },
+      },
+      "/v1/images/generations": {
+        post: {
+          summary: "OpenAI image generation (synchronous wrapper over /api/tasks sd)",
+          parameters: [
+            { name: "Idempotency-Key", in: "header", required: false, schema: { type: "string" } },
+            { name: "X-Client-Id", in: "header", required: false, schema: { type: "string" } },
+          ],
+          requestBody: {
+            required: true,
+            content: {
+              "application/json": {
+                schema: {
+                  type: "object",
+                  required: ["prompt"],
+                  properties: {
+                    model: { ...stringEnum(imageModels), description: "Defaults to the first bound image model if omitted" },
+                    prompt: { type: "string" },
+                    n: { type: "integer", minimum: 1, maximum: 16, default: 1 },
+                    size: { type: "string", default: "auto", description: '"auto" (1024x1024) or "<width>x<height>" within recipe maxPixels' },
+                    response_format: { type: "string", enum: ["b64_json", "url"], default: "b64_json" },
+                    seed: { type: "integer", description: "Optional extension for reproducible renders" },
+                  },
+                },
+              },
+            },
+          },
+          responses: {
+            "200": {
+              description: "Generated PNG image(s)",
+              content: {
+                "application/json": {
+                  schema: {
+                    type: "object",
+                    properties: {
+                      created: { type: "integer" },
+                      data: { type: "array", items: { type: "object", properties: { b64_json: { type: "string" }, url: { type: "string" } } } },
+                    },
+                  },
+                },
+              },
+            },
+            "400": { description: "Invalid request" },
+            "404": { description: "Unknown image model" },
+            "503": { description: "Model unavailable or resource_busy" },
+          },
+        },
+      },
+      "/v1/audio/transcriptions": {
+        post: {
+          summary: "OpenAI speech-to-text (multipart/form-data with file or raw WAV/MP3)",
+          requestBody: {
+            required: true,
+            content: {
+              "multipart/form-data": {
+                schema: {
+                  type: "object",
+                  required: ["file"],
+                  properties: {
+                    file: { type: "string", format: "binary" },
+                    model: stringEnum(sttModels),
+                    response_format: { type: "string", enum: ["json", "text", "verbose_json"] },
+                  },
+                },
+              },
+            },
+          },
+          responses: { "200": { description: "Transcript" } },
+        },
+      },
+      "/v1/audio/speech": {
+        post: {
+          summary: "OpenAI text-to-speech",
+          requestBody: {
+            required: true,
+            content: {
+              "application/json": {
+                schema: {
+                  type: "object",
+                  required: ["input"],
+                  properties: {
+                    model: stringEnum(ttsModels),
+                    input: { type: "string" },
+                    voice: { type: "string" },
+                    response_format: { type: "string", enum: ["wav", "pcm", "pcm16"], default: "wav" },
+                    stream: { type: "boolean", default: false },
+                  },
+                },
+              },
+            },
+          },
+          responses: { "200": { description: "Audio bytes (WAV or PCM16)" } },
+        },
+      },
+      "/api/tasks": {
+        post: {
+          summary: "Submit a durable async sd (generate or edit) or cli task",
+          parameters: [{ name: "X-Client-Id", in: "header", required: true, schema: { type: "string", pattern: "^[\\w.@:-]{1,64}$" } }],
+          requestBody: {
+            required: true,
+            content: {
+              "application/json": {
+                schema: {
+                  oneOf: [
+                    {
+                      type: "object",
+                      required: ["kind", "idempotencyKey", "recipe", "prompt", "width", "height"],
+                      properties: {
+                        kind: { const: "sd" },
+                        idempotencyKey: { type: "string" },
+                        recipe: stringEnum(sdRecipes),
+                        prompt: { type: "string" },
+                        width: { type: "integer", minimum: 64 },
+                        height: { type: "integer", minimum: 64 },
+                        n: { type: "integer", minimum: 1, maximum: 16 },
+                        seed: { type: "integer" },
+                        initImage: { type: "string", description: "sha256 of uploaded blob for image editing" },
+                        strength: { type: "number" },
+                        references: { type: "array", items: { type: "string" }, description: "sha256 blob IDs" },
+                        priority: { type: "string", enum: ["interactive", "batch"], default: "interactive" },
+                      },
+                    },
+                    {
+                      type: "object",
+                      required: ["kind", "idempotencyKey", "recipe", "inputs"],
+                      properties: {
+                        kind: { const: "cli" },
+                        idempotencyKey: { type: "string" },
+                        recipe: stringEnum(cliRecipes),
+                        inputs: { type: "object" },
+                        priority: { type: "string", enum: ["interactive", "batch"], default: "interactive" },
+                      },
+                    },
+                  ],
+                },
+              },
+            },
+          },
+          responses: { "202": { description: "Task queued" }, "200": { description: "Existing task returned for matching idempotencyKey" } },
+        },
+      },
+      "/api/tasks/check": {
+        post: { summary: "Validate a task body without executing it", responses: { "200": { description: "Validation summary" } } },
+      },
+      "/api/tasks/{id}": {
+        get: {
+          summary: "Inspect task state and result",
+          parameters: [{ name: "id", in: "path", required: true, schema: { type: "string", format: "uuid" } }],
+          responses: { "200": { description: "Task record" }, "404": { description: "Not found" } },
+        },
+      },
+      "/api/tasks/{id}/wait": {
+        get: {
+          summary: "Long-poll until task finishes or timeoutMs elapses",
+          parameters: [
+            { name: "id", in: "path", required: true, schema: { type: "string", format: "uuid" } },
+            { name: "timeoutMs", in: "query", required: false, schema: { type: "integer", default: 30000, maximum: 300000 } },
+          ],
+          responses: { "200": { description: "Task record" } },
+        },
+      },
+      "/api/tasks/{id}/cancel": {
+        post: {
+          summary: "Cancel a queued or running task",
+          parameters: [{ name: "id", in: "path", required: true, schema: { type: "string", format: "uuid" } }],
+          responses: { "200": { description: "Cancellation result" } },
+        },
+      },
+      "/api/tasks/{id}/ack": {
+        post: {
+          summary: "Acknowledge and delete a finished task record",
+          parameters: [{ name: "id", in: "path", required: true, schema: { type: "string", format: "uuid" } }],
+          responses: { "200": { description: "Ack result" } },
+        },
+      },
+      "/api/blobs/{sha256}": {
+        put: {
+          summary: "Upload raw binary blob verified against sha256",
+          parameters: [{ name: "sha256", in: "path", required: true, schema: { type: "string", pattern: "^[0-9a-f]{64}$" } }],
+          requestBody: { required: true, content: { "application/octet-stream": { schema: { type: "string", format: "binary" } } } },
+          responses: { "201": { description: "Stored" } },
+        },
+        get: {
+          summary: "Download stored blob",
+          parameters: [{ name: "sha256", in: "path", required: true, schema: { type: "string", pattern: "^[0-9a-f]{64}$" } }],
+          responses: { "200": { description: "Raw bytes" }, "404": { description: "Not found" } },
+        },
+      },
+      "/api/prewarm": {
+        post: {
+          summary: "Prewarm an engine or runtime",
+          requestBody: {
+            required: true,
+            content: { "application/json": { schema: { type: "object", required: ["target"], properties: { target: { type: "string" }, priority: { type: "string", enum: ["interactive", "batch"] } } } } },
+          },
+          responses: { "200": { description: "Prewarm result" } },
+        },
+      },
+      "/api/client/release": {
+        post: { summary: "Release single-client exclusivity lock", responses: { "200": { description: "Release result" } } },
+      },
+    },
+  };
+}

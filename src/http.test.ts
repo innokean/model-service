@@ -11,6 +11,7 @@ import { LocalEngineManager } from "./engines/manager.ts";
 import type { GpuProbe } from "./engines/nvidia.ts";
 import { Gateway } from "./gateway.ts";
 import { createHttpServer, guard } from "./http.ts";
+import { Images } from "./images.ts";
 import { noopLog } from "./log.ts";
 import { Scheduler } from "./scheduler/index.ts";
 import { Store } from "./store.ts";
@@ -259,7 +260,7 @@ describe("HTTP end-to-end (chat, exclusivity, audio, blobs, sd+cli tasks, upstre
             upscale: { recipe: "t/cli", devices: ["gpu0"] },
           },
           endpoints: {
-            openai: { chat: { "qwen-chat": "qwen" }, stt: { lfm3: "lfm3" }, tts: { lfm3: "lfm3" } },
+            openai: { chat: { "qwen-chat": "qwen" }, images: { "demo-sd": "demo-sd" }, stt: { lfm3: "lfm3" }, tts: { lfm3: "lfm3" } },
             upstream: { sd: "sd-main" },
             roles: { judge: "qwen" },
           },
@@ -276,11 +277,13 @@ describe("HTTP end-to-end (chat, exclusivity, audio, blobs, sd+cli tasks, upstre
       const gateway = new Gateway(cfg, scheduler, noopLog, unavailable);
       const audio = new Audio(cfg, scheduler, noopLog, unavailable);
       const tasks = new Tasks(cfg, store, blobs, engines, scheduler, noopLog, unavailable);
+      const images = new Images(cfg, tasks, blobs, unavailable, noopLog);
       const server = createHttpServer({
         cfg,
         scheduler,
         gateway,
         audio,
+        images,
         tasks,
         blobs,
         unavailable,
@@ -293,13 +296,36 @@ describe("HTTP end-to-end (chat, exclusivity, audio, blobs, sd+cli tasks, upstre
       const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
 
       try {
-        // 1. Registry & Models
+        // 1. Discovery (GET /, GET /api, GET /openapi.json), Registry & Models
+        const rootIndex = (await (await fetch(`${base}/`)).json()) as {
+          service: string;
+          capabilities: { openai: { images: { id: string }[] } };
+          routes: { method: string; path: string }[];
+        };
+        assert.equal(rootIndex.service, "model-service");
+        assert.deepEqual(rootIndex.capabilities.openai.images.map((i) => i.id), ["demo-sd"]);
+        assert.ok(rootIndex.routes.some((r) => r.method === "POST" && r.path === "/v1/images/generations"));
+        assert.ok(rootIndex.routes.some((r) => r.method === "POST" && r.path === "/api/tasks"));
+
+        const apiIdx = (await (await fetch(`${base}/api`)).json()) as { service: string };
+        assert.equal(apiIdx.service, "model-service");
+
+        const oas = (await (await fetch(`${base}/openapi.json`)).json()) as {
+          openapi: string;
+          paths: Record<string, unknown>;
+        };
+        assert.equal(oas.openapi, "3.1.0");
+        assert.ok(oas.paths["/v1/images/generations"]);
+        assert.ok(oas.paths["/api/tasks"]);
+
         const reg = (await (await fetch(`${base}/api/registry`)).json()) as { schemaVersion: number; recipes: { id: string }[] };
         assert.equal(reg.schemaVersion, 2);
         assert.equal(reg.recipes[0]!.id, "demo-sd");
 
-        const models = (await (await fetch(`${base}/v1/models`)).json()) as { data: { id: string }[] };
-        assert.deepEqual(models.data.map((m) => m.id).sort(), ["lfm3", "qwen-chat"]);
+        const models = (await (await fetch(`${base}/v1/models`)).json()) as { data: { id: string; capabilities?: string[] }[] };
+        assert.deepEqual(models.data.map((m) => m.id).sort(), ["demo-sd", "lfm3", "qwen-chat"]);
+        const imgModel = models.data.find((m) => m.id === "demo-sd");
+        assert.deepEqual(imgModel?.capabilities, ["image_generation"]);
 
         // 2. Chat with tools -> slot 0; side call without tools -> slot 1; streaming rewrites model id
         const rTool = (await (
@@ -378,6 +404,52 @@ describe("HTTP end-to-end (chat, exclusivity, audio, blobs, sd+cli tasks, upstre
         const renderedSha = doneSd.result.images[0].blob;
         const pngText = await (await fetch(`${base}/api/blobs/${renderedSha}`)).text();
         assert.equal(pngText, "PNG:red fox:7");
+
+        // 5b. OpenAI POST /v1/images/generations (b64_json, url, Idempotency-Key replay, validation errors)
+        const imgGenRes = await fetch(`${base}/v1/images/generations`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "X-Client-Id": "studio", "Idempotency-Key": "oai-img-1" },
+          body: JSON.stringify({ model: "demo-sd", prompt: "blue owl", size: "512x512", seed: 11, quality: "standard" }),
+        });
+        assert.equal(imgGenRes.status, 200);
+        const imgGen = (await imgGenRes.json()) as { created: number; data: [{ b64_json: string }] };
+        assert.equal(typeof imgGen.created, "number");
+        assert.equal(Buffer.from(imgGen.data[0].b64_json, "base64").toString("utf8"), "PNG:blue owl:11");
+
+        // Idempotency-Key replay returns the stored image without re-rendering
+        const imgReplayRes = await fetch(`${base}/v1/images/generations`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "X-Client-Id": "studio", "Idempotency-Key": "oai-img-1" },
+          body: JSON.stringify({ model: "demo-sd", prompt: "blue owl", size: "512x512", seed: 11, quality: "standard" }),
+        });
+        assert.equal(imgReplayRes.status, 200);
+        const imgReplay = (await imgReplayRes.json()) as { data: [{ b64_json: string }] };
+        assert.equal(imgReplay.data[0].b64_json, imgGen.data[0].b64_json);
+
+        const imgUrlRes = await fetch(`${base}/v1/images/generations`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "X-Client-Id": "studio" },
+          body: JSON.stringify({ prompt: "green frog", size: "512x512", seed: 19, response_format: "url" }),
+        });
+        assert.equal(imgUrlRes.status, 200);
+        const imgUrl = (await imgUrlRes.json()) as { data: [{ url: string }] };
+        assert.match(imgUrl.data[0].url, /\/api\/blobs\/[0-9a-f]{64}$/);
+        assert.equal(await (await fetch(imgUrl.data[0].url)).text(), "PNG:green frog:19");
+
+        const badImgModel = await fetch(`${base}/v1/images/generations`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "X-Client-Id": "studio" },
+          body: JSON.stringify({ model: "nope", prompt: "x" }),
+        });
+        assert.equal(badImgModel.status, 404);
+        assert.match(await badImgModel.text(), /available: demo-sd/);
+
+        const missingPrompt = await fetch(`${base}/v1/images/generations`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "X-Client-Id": "studio" },
+          body: JSON.stringify({ model: "demo-sd" }),
+        });
+        assert.equal(missingPrompt.status, 400);
 
         // 6. Upstream scheduled passthrough (/upstream/sd/*)
         const up = (await (await fetch(`${base}/upstream/sd/sdcpp/v1/capabilities`, { headers: { "X-Client-Id": "studio" } })).json()) as { hello: string };

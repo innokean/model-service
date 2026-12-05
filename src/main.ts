@@ -12,6 +12,7 @@ import { LocalEngineManager } from "./engines/manager.ts";
 import { NvidiaSmi } from "./engines/nvidia.ts";
 import { Gateway } from "./gateway.ts";
 import { createHttpServer, isLoopback } from "./http.ts";
+import { Images } from "./images.ts";
 import { createLog } from "./log.ts";
 import { checkModels, modelPlan, SINGLETON_SOCKET } from "./models/index.ts";
 import { Scheduler } from "./scheduler/index.ts";
@@ -94,6 +95,7 @@ async function main() {
   const gateway = new Gateway(cfg, scheduler, log, unavailable);
   const audio = new Audio(cfg, scheduler, log, unavailable);
   const tasks = new Tasks(cfg, store, blobs, engines, scheduler, log, unavailable);
+  const images = new Images(cfg, tasks, blobs, unavailable, log);
 
   const tokenFile = process.env.MODEL_SERVICE_TOKEN_FILE ?? process.env.BACKEND_TOKEN_FILE;
   const token = tokenFile ? readFileSync(tokenFile, "utf8").trim() || undefined : undefined;
@@ -120,6 +122,7 @@ async function main() {
     scheduler,
     gateway,
     audio,
+    images,
     tasks,
     blobs,
     unavailable,

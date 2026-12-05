@@ -79,6 +79,16 @@ npm run setup -- systemd --update
 systemctl --user start model-service
 ```
 
+## HTTP API
+
+Explore the live server at any time without reading source code:
+
+- `GET /` or `GET /api`: compact JSON index of routes, capabilities, enabled models/recipes, and `X-Client-Id` exclusivity metadata.
+- `GET /openapi.json`: OpenAPI 3.1 schema populated with the active config's models and recipes.
+- `GET /api/registry` and `GET /api/status`: detailed device/runtime/recipe metadata and live scheduler state.
+- OpenAI-compatible endpoints: `GET /v1/models`, `POST /v1/chat/completions`, `POST /v1/embeddings`, `POST /v1/images/generations`, `POST /v1/audio/transcriptions`, `POST /v1/audio/speech`.
+- Durable async tasks & blobs: `POST /api/tasks` (image generate/edit and CLI recipes; requires `X-Client-Id`), `GET /api/tasks/{id}/wait`, `PUT`/`GET /api/blobs/{sha256}`, plus scheduled `/upstream/<name>/*` passthrough.
+
 ## Other commands
 
 ```bash

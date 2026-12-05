@@ -120,6 +120,10 @@
       "chat": {
         "qwen3.8-27b": "qwen3.8"
       },
+      "images": {
+        "qwen-image-21": "qwen-image-21",
+        "qwen-image-21-turbo": "qwen-image-21-turbo"
+      },
       "stt": {
         "lfm3": "lfm3"
       },

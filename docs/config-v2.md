@@ -464,7 +464,8 @@ The `endpoints` block decouples public API names from internal enabled recipe ID
 - `endpoints.openai.chat`: maps OpenAI `model` IDs (and optional aliases) → enabled `llama` or `http` IDs.
 - `endpoints.openai.embeddings`: maps embedding model IDs → enabled IDs.
 - `endpoints.openai.stt` / `tts`: maps audio IDs → enabled `llama-router-model` or `http` IDs.
-- `endpoints.openai.images`: optional thin OpenAI `/v1/images/generations` bindings → enabled `sd-recipe` IDs.
+- `endpoints.openai.images`: OpenAI `POST /v1/images/generations` bindings → enabled `sd-recipe` IDs (listed in `GET /v1/models` with `capabilities: ["image_generation"]`). Accepts `prompt` (required), `model` (defaults to first binding), `n` (1–16), `size` (`"auto"` or `"<W>x<H>"` within recipe `limits.maxPixels`), `response_format` (`"b64_json"` default or `"url"`), optional `seed` extension, and optional `Idempotency-Key` header; delegates synchronously to `/api/tasks`.
+- Runtime discovery: `GET /` and `GET /api` return a compact JSON index of live routes, capabilities, and `X-Client-Id` exclusivity metadata; `GET /openapi.json` serves an OpenAPI 3.1.0 schema populated with the active config's model and recipe IDs.
 - `endpoints.upstream`: maps `/upstream/<name>/*` → enabled `runtime` or `http`/`llama` IDs (acquires scheduler lease, loads engine if needed, proxies raw HTTP).
 - `endpoints.roles`: optional metadata hints advertised via `GET /api/registry` (e.g., `judge`, `ground`).
 - Single-step async tasks (`POST /api/tasks`) execute any enabled `sd-recipe` or `cli` recipe with durable SQLite state, idempotency keys, blob inputs/outputs, and `sessionId` eager return.
