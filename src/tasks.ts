@@ -154,7 +154,7 @@ export class Tasks {
       if (o.initImage !== undefined && (typeof o.initImage !== "string" || !SHA.test(o.initImage))) {
         throw new TaskError(400, "initImage must be a sha256 blob id");
       }
-      const totalImages = refs.length + (o.initImage ? 1 : 0);
+      const totalImages = new Set([...refs, ...(o.initImage ? [o.initImage] : [])]).size;
       if (totalImages > entry.limits.maxInputImages) {
         throw new TaskError(400, `${totalImages} input images exceed ${entry.id} limit of ${entry.limits.maxInputImages}`);
       }
