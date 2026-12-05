@@ -36,7 +36,7 @@ export function apiIndex(cfg: ResolvedConfig, unavailable: Map<string, string>) 
       idleReleaseMs: cfg.policy.exclusivity.idleReleaseMs,
       clientHeader: "X-Client-Id",
       notes:
-        "In single-client mode, requests without X-Client-Id are identified by User-Agent. Set X-Client-Id consistently across related tools/subprocesses to share a session, or call POST /api/client/release when done.",
+        "In single-client mode, requests without X-Client-Id are identified by User-Agent. Pass the same X-Client-Id across related tools/subprocesses to share a session; only call POST /api/client/release when the entire client session is finished with model-service (not while your own LLM turns still use it).",
     },
     capabilities: {
       openai: {

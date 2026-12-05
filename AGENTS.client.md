@@ -6,9 +6,10 @@ Include or reference this file in your agent harness (such as OpenCode or Hermes
 
 - Send header `X-Client-Id` on every HTTP request to `model-service`, including OpenAI routes, `/api/tasks`, `/api/blobs`, and `/upstream/*`.
 - Use `$MODEL_SERVICE_CLIENT_ID` whenever that environment variable is set; your harness and child tools inherit it so they share one lock.
-- When `$MODEL_SERVICE_CLIENT_ID` is not set, generate one session-specific ID at the start of the session (1–64 chars of `[A-Za-z0-9_.@:-]`, such as `agent-7f3a9c`) and reuse that exact ID on every request and shell command in the session. Do not use a shared static name like `opencode` or `hermes`, because separate instances of the same app must have distinct IDs.
-- Never copy `active_client` from a `503 resource_busy` response into your own `X-Client-Id`, and never call `/admin/*` to force-release another client. Stop and report the owning `active_client` to the user so they can close that app or release it.
-- Call `POST /api/client/release` with your `X-Client-Id` when you finish a batch of work and no requests are in flight so another app does not have to wait out the idle timeout.
+- When `$MODEL_SERVICE_CLIENT_ID` is not set and your own LLM turns run on `model-service`, read `exclusivity.activeClient` from `GET /api/status` once and pass that exact value as `X-Client-Id` on your tool requests so they share your harness's lock.
+- When `$MODEL_SERVICE_CLIENT_ID` is not set and your LLM runs elsewhere (not on `model-service`), generate one session-specific ID at the start of the session (1–64 chars of `[A-Za-z0-9_.@:-]`, such as `agent-7f3a9c`) and reuse it on every request in the session. Do not use a shared static app name like `opencode` or `hermes`.
+- When a request returns `503 resource_busy`, stop and report the owning `active_client` to the user so they can close that app or release it. Never copy `active_client` from a `503` error and never call `/admin/*` to force-release another client.
+- Do not call `POST /api/client/release` while your own harness session is still running on `model-service`; the idle timeout releases the lock after the session ends. Call `POST /api/client/release` only when your LLM runs elsewhere and you are done using `model-service`.
 
 ## Discovering capabilities and calling endpoints
 

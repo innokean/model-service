@@ -2,6 +2,13 @@
 
 A single-user, single-host local AI resource manager for Linux. It owns GPUs and CPU inference pools, loads and unloads `llama.cpp`, `sd.cpp`, generic HTTP engines, and one-shot CLI tools from declarative recipes, and serves OpenAI-compatible, passthrough, and durable task APIs.
 
+Motivation:
+- agentic harnesses are very powerful interfaces able to solve a multitude of problems (coding, image generation, video creation)
+- running models locally has many advantages but you are typically constrained by limited resources
+- services like llama.cpp or sd.cpp are very efficient at what they are doing but lock your precious GPU resource
+
+So the perpose of `model-serive` is juggle these service for you while minimizing the swapping overhead.
+
 See [docs/config-v2.md](docs/config-v2.md) for the full configuration specification.
 
 ## Prerequisites
@@ -17,28 +24,44 @@ See [docs/config-v2.md](docs/config-v2.md) for the full configuration specificat
 
 ```bash
 npm install
-cp .env.example .env          # optional: override MODEL_SERVICE_MODELS_DIR, binary paths, etc.
-npm run bootstrap             # initializes tools/hf/.venv (via uv if needed), checks binaries,
-                              # downloads missing weights, installs & starts model-service.service
+cp .env.example .env    # optional: override MODEL_SERVICE_MODELS_DIR, binary paths, etc.
+npm run bootstrap
 ```
 
-What `npm run bootstrap` does — and does **not** do:
+What `npm run bootstrap` does:
+- Initializes tools/hf/.venv (via uv if needed), checks binaries, downloads missing model weights.
 - Installs `~/.config/systemd/user/model-service.service` and **starts** it for the current session.
-- Does **not** run `systemctl --user enable` (so it will not auto-start on login unless you opt in).
 - Never overwrites an existing conflicting unit file.
 
-To enable auto-start on login or manage the service directly:
-
+It does **not** run `systemctl --user enable` (so it will not auto-start on login unless you opt in).
+Enable auto-start on login and start the service:
 ```bash
-systemctl --user enable model-service    # start automatically on login
+systemctl --user enable model-service
 systemctl --user start model-service
-systemctl --user stop model-service
-systemctl --user restart model-service
-systemctl --user status model-service
-journalctl --user -u model-service -f
 ```
 
-## Ongoing configuration & updates (`npm run setup`)
+Finally, point your harness to the service. Here is an example configuration for Opencode:
+```json
+{
+  "$schema": "https://opencode.ai/config.json",
+  "provider": {
+    "model-service": {
+      "npm": "@ai-sdk/openai-compatible",
+      "name": "Model Service backend",
+      "options": { "baseURL": "http://127.0.0.1:8095/v1", "timeout": false },
+      "models": {
+        "qwen3.8-27b": { "name": "Qwen3.8-27B", "limit": { "context": 114688, "output": 16384 }, "attachment": true }
+      }
+    }
+  }
+}
+```
+Once the agent is running, ask it to read `AGENTS.client.md` and it should be able to figure out on its own how to use the API and generate images using diffusion models. 
+
+
+## Configuration & updates
+
+### `npm run setup`
 
 After initial bootstrap, make all configuration, recipe, and systemd unit changes through `npm run setup`:
 
@@ -52,6 +75,19 @@ npm run setup -- recipes disable pe-vl
 npm run setup -- systemd --show    # print generated model-service.service unit
 npm run setup -- systemd --diff    # diff installed unit vs current config/.env
 npm run setup -- systemd --update  # safely update unit (requires service stopped) + daemon-reload
+```
+
+### Service management
+
+Disable/Enable auto-start on login or manage the service directly:
+```bash
+systemctl --user stop model-service
+systemctl --user disable model-service
+systemctl --user enable model-service
+systemctl --user start model-service
+systemctl --user restart model-service
+systemctl --user status model-service
+journalctl --user -u model-service -f
 ```
 
 ### Adding new recipes
@@ -88,6 +124,10 @@ Explore the live server at any time without reading source code:
 - `GET /api/registry` and `GET /api/status`: detailed device/runtime/recipe metadata and live scheduler state.
 - OpenAI-compatible endpoints: `GET /v1/models`, `POST /v1/chat/completions`, `POST /v1/embeddings`, `POST /v1/images/generations`, `POST /v1/audio/transcriptions`, `POST /v1/audio/speech`.
 - Durable async tasks & blobs: `POST /api/tasks` (image generate/edit and CLI recipes; requires `X-Client-Id`), `GET /api/tasks/{id}/wait`, `PUT`/`GET /api/blobs/{sha256}`, plus scheduled `/upstream/<name>/*` passthrough.
+
+### Agent harnesses (OpenCode, Hermes, etc.)
+
+Give agent clients [AGENTS.client.md](AGENTS.client.md) so they discover the API cleanly and send a consistent per-session `X-Client-Id`. To isolate multiple instances of the same harness while letting each instance's child tools share its lock, launch each instance with a unique `MODEL_SERVICE_CLIENT_ID` (for example `MODEL_SERVICE_CLIENT_ID="opencode-$$" exec opencode "$@"`) and configure the provider's custom headers to send `X-Client-Id` from that variable.
 
 ## Other commands
 
