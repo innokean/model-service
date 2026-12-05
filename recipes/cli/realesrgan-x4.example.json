@@ -1,0 +1,27 @@
+{
+  "adapter": "cli",
+  "binary": "realesrgan",
+  "files": {
+    "weights": "/opt/models/local/realesrgan-x4plus.bin",
+    "param": "/opt/models/local/realesrgan-x4plus.param"
+  },
+  "inputs": {
+    "image": {
+      "kind": "blob",
+      "required": true
+    },
+    "scale": {
+      "kind": "integer",
+      "enum": [2, 4],
+      "default": 4
+    }
+  },
+  "outputs": {
+    "image": {
+      "kind": "blob",
+      "path": "{work}/out.png"
+    }
+  },
+  "command": ["-i", "{input:image}", "-o", "{work}/out.png", "-s", "{input:scale}", "-m", "{fileDir:weights}"],
+  "timeoutMs": 120000
+}

@@ -1,0 +1,23 @@
+{
+  "name": "model-service",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=24"
+  },
+  "scripts": {
+    "start": "node src/main.ts",
+    "modelctl": "node src/cli.ts",
+    "models": "node src/models/cli.ts",
+    "bootstrap": "node src/models/cli.ts bootstrap",
+    "setup": "node src/setup.ts",
+    "systemd": "node src/systemd.ts",
+    "test": "node --test \"src/**/*.test.ts\"",
+    "typecheck": "tsc -p tsconfig.json --noEmit"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "typescript": "^5.9.0"
+  }
+}

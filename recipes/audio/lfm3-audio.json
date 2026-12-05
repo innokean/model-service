@@ -1,0 +1,24 @@
+{
+  "adapter": "llama-router-model",
+  "files": {
+    "model": "hf://LiquidAI/LFM3-Audio-2B-GGUF/LFM3-Audio-2B-Q4_K_M.gguf",
+    "mmproj": "hf://LiquidAI/LFM3-Audio-2B-GGUF/mmproj-LFM3-Audio-2B-Q8_0.gguf"
+  },
+  "ctxSize": 8192,
+  "capabilities": {
+    "chat": false,
+    "stt": {
+      "maxSeconds": 300
+    },
+    "tts": {
+      "voices": ["female", "male"],
+      "defaultVoice": "female",
+      "maxChars": 400,
+      "sampleRate": 24000,
+      "streaming": true,
+      "request": {
+        "lang": "en"
+      }
+    }
+  }
+}

@@ -1,0 +1,428 @@
+import assert from "node:assert/strict";
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import type { AddressInfo } from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { describe, it } from "node:test";
+import { Audio } from "./audio.ts";
+import { Blobs, sha256 } from "./blobs.ts";
+import { parseHostConfig } from "./config/loader.ts";
+import { LocalEngineManager } from "./engines/manager.ts";
+import type { GpuProbe } from "./engines/nvidia.ts";
+import { Gateway } from "./gateway.ts";
+import { createHttpServer, guard } from "./http.ts";
+import { noopLog } from "./log.ts";
+import { Scheduler } from "./scheduler/index.ts";
+import { Store } from "./store.ts";
+import { Tasks } from "./tasks.ts";
+
+const fakeProbe: GpuProbe = {
+  snapshot: async () => new Map([["GPU-0", { uuid: "GPU-0", usedMiB: 100, totalMiB: 24576, apps: [] }]]),
+};
+
+function makeScript(dir: string, name: string, body: string): string {
+  const p = join(dir, name);
+  writeFileSync(p, `#!${process.execPath}\n${body}\n`, "utf8");
+  chmodSync(p, 0o755);
+  return p;
+}
+
+function makeWav(seconds: number, sampleRate = 16000): Buffer {
+  const dataBytes = Math.round(seconds * sampleRate * 2);
+  const buf = Buffer.alloc(44 + dataBytes);
+  buf.write("RIFF", 0, "latin1");
+  buf.writeUInt32LE(36 + dataBytes, 4);
+  buf.write("WAVE", 8, "latin1");
+  buf.write("fmt ", 12, "latin1");
+  buf.writeUInt32LE(16, 16);
+  buf.writeUInt16LE(1, 20); // PCM
+  buf.writeUInt16LE(1, 22); // mono
+  buf.writeUInt32LE(sampleRate, 24);
+  buf.writeUInt32LE(sampleRate * 2, 28); // byteRate
+  buf.writeUInt16LE(2, 32);
+  buf.writeUInt16LE(16, 34);
+  buf.write("data", 36, "latin1");
+  buf.writeUInt32LE(dataBytes, 40);
+  return buf;
+}
+
+describe("HTTP guard", () => {
+  const hosts = new Set(["127.0.0.1", "localhost"]);
+  it("enforces host, origin, OPTIONS, content-type, admin loopback, and remote token", () => {
+    assert.equal(guard({ method: "GET", headers: { host: "evil.com" }, url: "/v1/models", remoteAddress: "127.0.0.1" }, hosts, [])?.[0], 421);
+    assert.equal(guard({ method: "GET", headers: { host: "127.0.0.1:8095", origin: "https://evil.com" }, url: "/v1/models", remoteAddress: "127.0.0.1" }, hosts, [])?.[0], 403);
+    assert.equal(guard({ method: "OPTIONS", headers: { host: "127.0.0.1:8095" }, url: "/v1/models", remoteAddress: "127.0.0.1" }, hosts, [])?.[0], 405);
+    assert.equal(guard({ method: "POST", headers: { host: "127.0.0.1:8095", "content-type": "text/plain" }, url: "/v1/chat/completions", remoteAddress: "127.0.0.1" }, hosts, [])?.[0], 415);
+    assert.equal(guard({ method: "POST", headers: { host: "127.0.0.1:8095", "content-type": "application/json" }, url: "/admin/shutdown", remoteAddress: "192.168.1.50" }, hosts, [])?.[0], 403);
+    assert.equal(guard({ method: "GET", headers: { host: "127.0.0.1:8095" }, url: "/v1/models", remoteAddress: "192.168.1.50" }, hosts, [], "secret")?.[0], 401);
+    assert.equal(guard({ method: "GET", headers: { host: "127.0.0.1:8095", authorization: "Bearer secret" }, url: "/v1/models", remoteAddress: "192.168.1.50" }, hosts, [], "secret"), null);
+  });
+});
+
+describe("HTTP end-to-end (chat, exclusivity, audio, blobs, sd+cli tasks, upstream)", () => {
+  it("serves OpenAI chat/audio, enforces single-client exclusivity, runs sd & cli tasks, and proxies /upstream", async () => {
+    const tmp = mkdtempSync(join(tmpdir(), "ms-http-e2e-"));
+    try {
+      const mChat = join(tmp, "chat.gguf");
+      const mAudio = join(tmp, "audio.gguf");
+      const mDiff = join(tmp, "diff.safetensors");
+      const mUpscale = join(tmp, "up.bin");
+      for (const f of [mChat, mAudio, mDiff, mUpscale]) writeFileSync(f, "weights");
+
+      const recipesDir = join(tmp, "recipes");
+      mkdirSync(join(recipesDir, "t"), { recursive: true });
+      writeFileSync(join(recipesDir, "t/chat.json"), JSON.stringify({ adapter: "llama", binary: "llama", name: "Chat", files: { model: mChat }, context: 8192 }));
+      writeFileSync(
+        join(recipesDir, "t/audio.json"),
+        JSON.stringify({
+          adapter: "llama-router-model",
+          files: { model: mAudio },
+          ctxSize: 4096,
+          capabilities: { stt: { maxSeconds: 30 }, tts: { voices: ["female", "male"], defaultVoice: "female", maxChars: 200, sampleRate: 24000, streaming: true } },
+        }),
+      );
+      writeFileSync(
+        join(recipesDir, "t/sd.json"),
+        JSON.stringify({
+          adapter: "sd-recipe",
+          sdRecipe: "demo-sd",
+          files: { diffusion_model: mDiff },
+          sample: { sample_steps: 4 },
+          limits: { maxPixels: 1024 * 1024, maxInputImages: 4 },
+          modes: ["generate", "edit"],
+        }),
+      );
+      writeFileSync(
+        join(recipesDir, "t/cli.json"),
+        JSON.stringify({
+          adapter: "cli",
+          binary: "upscale",
+          files: { weights: mUpscale },
+          inputs: { image: { kind: "blob", required: true }, scale: { kind: "integer", enum: [2, 4], default: 2 } },
+          outputs: { image: { kind: "blob", path: "{work}/out.png" } },
+          command: ["-i", "{input:image}", "-o", "{work}/out.png", "-s", "{input:scale}"],
+          timeoutMs: 5000,
+        }),
+      );
+
+      const llamaBin = makeScript(
+        tmp,
+        "stub-llama",
+        `
+        const http = require("node:http");
+        const fs = require("node:fs");
+        const args = process.argv.slice(2);
+        const arg = (k) => { const i = args.indexOf(k); return i >= 0 ? args[i + 1] : undefined; };
+        const port = Number(arg("--port"));
+        const key = arg("--api-key");
+        const preset = arg("--models-preset");
+        const isRouter = !!preset;
+        const states = {};
+        if (isRouter) {
+          const ini = fs.readFileSync(preset, "utf8");
+          for (const m of ini.matchAll(/^\\[([^\\]*][^\\]]*)\\]$/gm)) states[m[1]] = "unloaded";
+        }
+        http.createServer((req, res) => {
+          if (req.headers.authorization !== "Bearer " + key) { res.writeHead(401); return res.end(); }
+          if (req.url === "/health") { res.writeHead(200); return res.end("ok"); }
+          if (!isRouter && req.url === "/props") {
+            res.writeHead(200, { "Content-Type": "application/json" });
+            return res.end(JSON.stringify({ model_path: arg("-m"), n_ctx_train: 16384 }));
+          }
+          if (!isRouter && req.url === "/slots") {
+            const np = Number(arg("-np"));
+            const ctx = Number(arg("-c"));
+            res.writeHead(200, { "Content-Type": "application/json" });
+            return res.end(JSON.stringify(Array.from({ length: np }, (_, id) => ({ id, n_ctx: ctx }))));
+          }
+          if (!isRouter && req.url.startsWith("/slots/0?action=")) {
+            res.writeHead(200, { "Content-Type": "application/json" });
+            return res.end(JSON.stringify({ n_saved: 10, n_restored: 10 }));
+          }
+          if (isRouter && req.url === "/models") {
+            res.writeHead(200, { "Content-Type": "application/json" });
+            return res.end(JSON.stringify({ data: Object.entries(states).map(([id, value]) => ({ id, status: { value } })) }));
+          }
+          const chunks = [];
+          req.on("data", (c) => chunks.push(c));
+          req.on("end", () => {
+            const raw = Buffer.concat(chunks);
+            if (isRouter && (req.url === "/models/load" || req.url === "/models/unload")) {
+              const { model } = JSON.parse(raw.toString("utf8"));
+              states[model] = req.url.endsWith("/load") ? "loaded" : "unloaded";
+              res.writeHead(200, { "Content-Type": "application/json" });
+              return res.end("{}");
+            }
+            if (req.url === "/v1/audio/transcriptions") {
+              res.writeHead(200, { "Content-Type": "application/json" });
+              return res.end(JSON.stringify({ text: "hello from stt" }));
+            }
+            if (req.url === "/tts") {
+              res.writeHead(200, { "Content-Type": "audio/pcm" });
+              res.write(Buffer.from([1, 2, 3, 4]));
+              return res.end(Buffer.from([5, 6, 7, 8]));
+            }
+            if (req.url === "/v1/chat/completions") {
+              const body = JSON.parse(raw.toString("utf8"));
+              if (body.stream) {
+                res.writeHead(200, { "Content-Type": "text/event-stream" });
+                res.write("data: " + JSON.stringify({ model: "internal", choices: [{ delta: { content: "slot=" + body.id_slot }, finish_reason: "stop" }] }) + "\\n\\n");
+                return res.end("data: [DONE]\\n\\n");
+              }
+              res.writeHead(200, { "Content-Type": "application/json" });
+              return res.end(JSON.stringify({ model: "internal", choices: [{ message: { content: "slot=" + body.id_slot }, finish_reason: "stop" }] }));
+            }
+            res.writeHead(404); res.end();
+          });
+        }).listen(port, "127.0.0.1");
+        `,
+      );
+
+      const sdBin = makeScript(
+        tmp,
+        "stub-sd",
+        `
+        const http = require("node:http");
+        const args = process.argv.slice(2);
+        const port = Number(args[args.indexOf("--listen-port") + 1]);
+        const jobs = new Map();
+        http.createServer((req, res) => {
+          if (req.url === "/sdcpp/v1/models/status") { res.writeHead(200); return res.end("{}"); }
+          if (req.url === "/sdcpp/v1/capabilities") {
+            res.writeHead(200, { "Content-Type": "application/json" });
+            return res.end(JSON.stringify({ generation_model_selection: true, hello: "upstream" }));
+          }
+          if (req.method === "POST" && req.url === "/sdcpp/v1/img_gen") {
+            const chunks = [];
+            req.on("data", (c) => chunks.push(c));
+            req.on("end", () => {
+              const body = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+              const id = "sd-" + body.seed;
+              jobs.set(id, { id, status: "completed", result: { images: [{ index: 0, b64_json: Buffer.from("PNG:" + body.prompt + ":" + body.seed).toString("base64") }] }, error: null });
+              res.writeHead(200, { "Content-Type": "application/json" });
+              res.end(JSON.stringify({ id }));
+            });
+            return;
+          }
+          const m = /^\\/sdcpp\\/v1\\/jobs\\/([^/]+)$/.exec(req.url);
+          if (m) {
+            res.writeHead(200, { "Content-Type": "application/json" });
+            return res.end(JSON.stringify(jobs.get(m[1])));
+          }
+          res.writeHead(404); res.end();
+        }).listen(port, "127.0.0.1");
+        `,
+      );
+
+      const cliBin = makeScript(
+        tmp,
+        "stub-cli",
+        `
+        const fs = require("node:fs");
+        const args = process.argv.slice(2);
+        const data = fs.readFileSync(args[args.indexOf("-i") + 1]);
+        const scale = args[args.indexOf("-s") + 1];
+        fs.writeFileSync(args[args.indexOf("-o") + 1], Buffer.concat([data, Buffer.from("+up" + scale)]));
+        `,
+      );
+
+      const cfg = parseHostConfig(
+        {
+          schemaVersion: 2,
+          dataRoot: join(tmp, "data"),
+          modelsDir: join(tmp, "models"),
+          recipeDirs: [recipesDir],
+          binaries: { llama: llamaBin, sd: sdBin, upscale: cliBin },
+          isolation: { mode: "direct" },
+          devices: {
+            gpu0: { kind: "gpu", uuid: "GPU-0", reserveMiB: 512, home: "qwen", freedMs: 500, freeMs: 0 },
+            cpu: { kind: "cpu", reserveMiB: 1, home: "audio-cpu", freedMs: 500, freeMs: 0 },
+          },
+          policy: {
+            exclusivity: { mode: "single-client", onConflict: "reject", idleReleaseMs: 60_000, exemptClients: ["modelctl"] },
+            scheduler: { holdMs: 100, holdRemoteMs: 500, overlapRemotePrewarm: true, maxStreak: { interactive: 4, batch: 8 }, chatLingerMs: 50, idleReturnMs: 5000, pollBackoffMs: [5, 10] },
+            limits: { maxQueuedTasks: 16, blobMaxBytes: 10 * 1024 * 1024, maxImagePixels: 16 * 1024 * 1024, retentionDays: 7, diskFloorMiB: 1 },
+          },
+          runtimes: {
+            "sd-main": { adapter: "sd", binary: "sd", devices: ["gpu0"], backend: "cuda0" },
+            "audio-cpu": { adapter: "llama-router", binary: "llama", devices: ["cpu"] },
+          },
+          enable: {
+            qwen: { recipe: "t/chat", devices: ["gpu0"], slots: { count: 2, window: "shared", sideReserve: 1024, routing: "tools-on-0", persist: { slot: 0, skipIfClean: true } } },
+            "demo-sd": { recipe: "t/sd", runtime: "sd-main" },
+            lfm3: { recipe: "t/audio", runtime: "audio-cpu", residency: "pinned" },
+            upscale: { recipe: "t/cli", devices: ["gpu0"] },
+          },
+          endpoints: {
+            openai: { chat: { "qwen-chat": "qwen" }, stt: { lfm3: "lfm3" }, tts: { lfm3: "lfm3" } },
+            upstream: { sd: "sd-main" },
+            roles: { judge: "qwen" },
+          },
+        },
+        join(tmp, "host.json"),
+        { rootDir: tmp },
+      );
+
+      const store = new Store(cfg.dataRoot);
+      const blobs = new Blobs(cfg.dataRoot);
+      const engines = new LocalEngineManager(cfg, store, blobs, fakeProbe, noopLog);
+      const unavailable = new Map<string, string>();
+      const scheduler = new Scheduler(cfg, engines, noopLog, unavailable);
+      const gateway = new Gateway(cfg, scheduler, noopLog, unavailable);
+      const audio = new Audio(cfg, scheduler, noopLog, unavailable);
+      const tasks = new Tasks(cfg, store, blobs, engines, scheduler, noopLog, unavailable);
+      const server = createHttpServer({
+        cfg,
+        scheduler,
+        gateway,
+        audio,
+        tasks,
+        blobs,
+        unavailable,
+        log: noopLog,
+        shutdown: () => {},
+        status: () => ({ pid: process.pid, ...scheduler.status(), activeTasks: tasks.activeCount() }),
+      });
+
+      await new Promise<void>((res) => server.listen(0, "127.0.0.1", () => res()));
+      const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+
+      try {
+        // 1. Registry & Models
+        const reg = (await (await fetch(`${base}/api/registry`)).json()) as { schemaVersion: number; recipes: { id: string }[] };
+        assert.equal(reg.schemaVersion, 2);
+        assert.equal(reg.recipes[0]!.id, "demo-sd");
+
+        const models = (await (await fetch(`${base}/v1/models`)).json()) as { data: { id: string }[] };
+        assert.deepEqual(models.data.map((m) => m.id).sort(), ["lfm3", "qwen-chat"]);
+
+        // 2. Chat with tools -> slot 0; side call without tools -> slot 1; streaming rewrites model id
+        const rTool = (await (
+          await fetch(`${base}/v1/chat/completions`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json", "X-Client-Id": "studio", "X-Session-Id": "s1" },
+            body: JSON.stringify({ model: "qwen-chat", messages: [{ role: "user", content: "hi" }], tools: [{ type: "function", function: { name: "t" } }] }),
+          })
+        ).json()) as { model: string; choices: [{ message: { content: string } }] };
+        assert.equal(rTool.model, "qwen-chat");
+        assert.equal(rTool.choices[0].message.content, "slot=0");
+
+        const rSide = (await (
+          await fetch(`${base}/v1/chat/completions`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json", "X-Client-Id": "studio", "X-Session-Id": "s1" },
+            body: JSON.stringify({ model: "qwen-chat", messages: [{ role: "user", content: "judge" }] }),
+          })
+        ).json()) as { choices: [{ message: { content: string } }] };
+        assert.equal(rSide.choices[0].message.content, "slot=1");
+
+        // 3. Exclusivity: hermes gets 503 resource_busy while studio owns the service
+        const conflict = await fetch(`${base}/v1/chat/completions`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "X-Client-Id": "hermes" },
+          body: JSON.stringify({ model: "qwen-chat", messages: [{ role: "user", content: "yo" }] }),
+        });
+        assert.equal(conflict.status, 503);
+        const conflictBody = (await conflict.json()) as { error: { type: string; active_client: string } };
+        assert.equal(conflictBody.error.type, "resource_busy");
+        assert.equal(conflictBody.error.active_client, "studio");
+
+        // 4. Audio STT & streaming TTS (under studio)
+        const wav = makeWav(0.2);
+        const sttRes = (await (
+          await fetch(`${base}/v1/audio/transcriptions?model=lfm3`, {
+            method: "POST",
+            headers: { "Content-Type": "application/octet-stream", "X-Client-Id": "studio" },
+            body: new Uint8Array(wav),
+          })
+        ).json()) as { text: string };
+        assert.equal(sttRes.text, "hello from stt");
+
+        const ttsRes = await fetch(`${base}/v1/audio/speech`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "X-Client-Id": "studio" },
+          body: JSON.stringify({ model: "lfm3", input: "hello", response_format: "pcm16", stream: true }),
+        });
+        assert.equal(ttsRes.status, 200);
+        assert.equal(ttsRes.headers.get("x-sample-rate"), "24000");
+        assert.equal((await ttsRes.arrayBuffer()).byteLength, 8);
+
+        // 5. Durable SD task + idempotency + blob GET
+        const sdBody = { kind: "sd", idempotencyKey: "k1", recipe: "demo-sd", prompt: "red fox", width: 512, height: 512, seed: 7 };
+        const t1 = await fetch(`${base}/api/tasks`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "X-Client-Id": "studio" },
+          body: JSON.stringify(sdBody),
+        });
+        assert.equal(t1.status, 202);
+        const t1Json = (await t1.json()) as { id: string };
+
+        // Replay returns 200 with same task id
+        const t1Replay = await fetch(`${base}/api/tasks`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "X-Client-Id": "studio" },
+          body: JSON.stringify(sdBody),
+        });
+        assert.equal(t1Replay.status, 200);
+
+        const doneSd = (await (await fetch(`${base}/api/tasks/${t1Json.id}/wait?timeoutMs=5000`)).json()) as {
+          state: string;
+          result: { images: [{ blob: string; seed: number }] };
+        };
+        assert.equal(doneSd.state, "committed");
+        const renderedSha = doneSd.result.images[0].blob;
+        const pngText = await (await fetch(`${base}/api/blobs/${renderedSha}`)).text();
+        assert.equal(pngText, "PNG:red fox:7");
+
+        // 6. Upstream scheduled passthrough (/upstream/sd/*)
+        const up = (await (await fetch(`${base}/upstream/sd/sdcpp/v1/capabilities`, { headers: { "X-Client-Id": "studio" } })).json()) as { hello: string };
+        assert.equal(up.hello, "upstream");
+
+        // 7. Durable CLI task consuming blob from step 5 directly via disk path
+        const cliRes = await fetch(`${base}/api/tasks`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "X-Client-Id": "studio" },
+          body: JSON.stringify({ kind: "cli", idempotencyKey: "cli1", recipe: "upscale", inputs: { image: renderedSha, scale: 4 } }),
+        });
+        assert.equal(cliRes.status, 202);
+        const cliTask = (await cliRes.json()) as { id: string };
+        const doneCli = (await (await fetch(`${base}/api/tasks/${cliTask.id}/wait?timeoutMs=5000`)).json()) as {
+          state: string;
+          result: { outputs: { image: { sha: string } } };
+        };
+        assert.equal(doneCli.state, "committed");
+        const upBytes = await (await fetch(`${base}/api/blobs/${doneCli.result.outputs.image.sha}`)).text();
+        assert.equal(upBytes, "PNG:red fox:7+up4");
+
+        // 8. Blob PUT round-trip + Studio releases exclusivity -> Hermes succeeds!
+        const sample = Buffer.from("custom-input");
+        const sha = sha256(sample);
+        const put = await fetch(`${base}/api/blobs/${sha}`, {
+          method: "PUT",
+          headers: { "Content-Type": "application/octet-stream", "X-Client-Id": "studio" },
+          body: new Uint8Array(sample),
+        });
+        assert.equal(put.status, 201);
+
+        const rel = await fetch(`${base}/api/client/release`, { method: "POST", headers: { "X-Client-Id": "studio" } });
+        assert.equal(((await rel.json()) as { released: boolean }).released, true);
+
+        const hermesOk = await fetch(`${base}/v1/chat/completions`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "X-Client-Id": "hermes" },
+          body: JSON.stringify({ model: "qwen-chat", messages: [{ role: "user", content: "now my turn" }], stream: true }),
+        });
+        assert.equal(hermesOk.status, 200);
+        const sseText = await hermesOk.text();
+        assert.match(sseText, /"model":"qwen-chat"/);
+        assert.match(sseText, /\[DONE\]/);
+      } finally {
+        server.close();
+        await tasks.shutdown();
+        store.close();
+      }
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+});

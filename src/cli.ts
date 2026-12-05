@@ -1,0 +1,117 @@
+import { loadConfig } from "./config/loader.ts";
+import { configPath } from "./config/paths.ts";
+
+/**
+ * modelctl: local owner CLI for model-service.
+ *
+ *   npm run modelctl -- status | registry
+ *   npm run modelctl -- drain <device> | resume <device>
+ *   npm run modelctl -- release [--force]
+ *   npm run modelctl -- shutdown
+ *   npm run modelctl -- clients [base-url]
+ */
+
+const cfg = loadConfig(configPath());
+const local = `http://127.0.0.1:${cfg.listen.port}`;
+const [cmd, arg, flag] = process.argv.slice(2);
+
+async function post(path: string, body: unknown) {
+  const r = await fetch(local + path, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "X-Client-Id": "modelctl" },
+    body: JSON.stringify(body),
+  });
+  process.stdout.write(`${r.status} ${await r.text()}\n`);
+  if (!r.ok) process.exitCode = 1;
+}
+
+interface ModelInfo {
+  id: string;
+  name?: string;
+  context_length?: number;
+  input_modalities?: ("text" | "image")[];
+  thinking?: unknown;
+}
+
+async function clients(base: string) {
+  const models = (((await (await fetch(`${local}/v1/models`, { headers: { "X-Client-Id": "modelctl" } })).json()) as { data: ModelInfo[] }).data ?? []).filter(
+    (m) => typeof m.context_length === "number",
+  );
+  const firstModel = models[0]?.id ?? "qwen3.8-27b";
+  const hermes = `# hermes: ~/.hermes/config.yaml
+model:
+  default: ${firstModel}
+  provider: custom
+  base_url: ${base}/v1
+  api_key: local`;
+
+  const pi = {
+    $schema: "https://pi.dev/schemas/models.schema.json",
+    providers: {
+      "model-service": {
+        baseUrl: `${base}/v1`,
+        api: "openai-completions",
+        apiKey: "none",
+        compat: { supportsDeveloperRole: false, supportsReasoningEffort: false, supportsStore: false, thinkingFormat: "qwen-chat-template" },
+        models: models.map((m) => ({
+          id: m.id,
+          name: m.name ?? m.id,
+          reasoning: m.thinking !== null && m.thinking !== undefined,
+          input: m.input_modalities ?? ["text"],
+          contextWindow: m.context_length!,
+          maxTokens: m.context_length! >= 65536 ? 16384 : 8192,
+        })),
+      },
+    },
+  };
+
+  const opencode = {
+    $schema: "https://opencode.ai/config.json",
+    provider: {
+      "model-service": {
+        npm: "@ai-sdk/openai-compatible",
+        name: "model-service",
+        options: { baseURL: `${base}/v1`, timeout: false },
+        models: Object.fromEntries(
+          models.map((m) => [
+            m.id,
+            {
+              name: m.name ?? m.id,
+              limit: { context: m.context_length!, output: m.context_length! >= 65536 ? 16384 : 8192 },
+              attachment: (m.input_modalities ?? []).includes("image"),
+            },
+          ]),
+        ),
+      },
+    },
+  };
+
+  process.stdout.write(
+    `${hermes}\n\n# pi: ~/.pi/agent/models.json\n${JSON.stringify(pi, null, 2)}\n\n# opencode: opencode.json\n${JSON.stringify(opencode, null, 2)}\n`,
+  );
+}
+
+switch (cmd) {
+  case "status":
+    process.stdout.write(JSON.stringify(await (await fetch(`${local}/api/status`, { headers: { "X-Client-Id": "modelctl" } })).json(), null, 2) + "\n");
+    break;
+  case "registry":
+    process.stdout.write(JSON.stringify(await (await fetch(`${local}/api/registry`, { headers: { "X-Client-Id": "modelctl" } })).json(), null, 2) + "\n");
+    break;
+  case "drain":
+  case "resume":
+    await post(`/admin/${cmd}`, { device: arg ?? "gpu0" });
+    break;
+  case "release":
+    await post("/admin/release", { force: arg === "--force" || flag === "--force" });
+    break;
+  case "shutdown":
+    await post("/admin/shutdown", {});
+    break;
+  case "clients":
+    await clients(arg ?? local);
+    break;
+  default:
+    process.stderr.write("usage: modelctl status | registry | drain <device> | resume <device> | release [--force] | shutdown | clients [base-url]\n");
+    process.exitCode = 2;
+}

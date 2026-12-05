@@ -1,0 +1,490 @@
+# `model-service` Configuration Design (v2)
+
+**Status:** Draft specification  
+**Target:** Single-user, single-host (Linux-first) local AI resource manager supporting `llama.cpp`, `sd.cpp`, generic managed HTTP engines, and one-shot CLI tools across GPUs and CPUs.
+
+---
+
+## 1. Design Principles
+
+1. **Separate reusable recipes from host setup.** Recipe files describe a model or engine's files, flags, capabilities, and defaults. A machine's `host.json` describes hardware, binaries, isolation, policy, and which recipes are enabled and where they run.
+2. **Stability over cleverness (1 engine per device).** No two running engine processes may claim overlapping devices. Multi-model residency happens only inside engines that explicitly manage it themselves (`llama-router` with `pinned`/`swap` lanes, and `sd-server` with per-request recipe switching).
+3. **Single demanding active application.** The host is designed for one user running one demanding client at a time (e.g., Studio *or* Hermes *or* batch `art`), with explicit conflict signalling so a second app fails fast with a clear message instead of thrashing RAM/VRAM.
+4. **Opt-in slots and KV persistence.** `llama.cpp` recipes default to `slots: 1` with no KV saving. Multi-slot routing (`SlotBook`) and tmpfs slot-0 persistence are enabled only on interactive/orchestrator profiles that need them.
+5. **Operator-managed binaries and human-readable model storage.** `model-service` never compiles engines, auto-updates weights, prunes models, or uses content-addressed model filenames. Model storage remains:
+   - `<modelsDir>/hf/<org>/<repo>/<original-path>`
+   - `<modelsDir>/local/` (referenced by absolute path)
+   - `<modelsDir>/derived/sdroot/` (generated hard links for `sd-server`)
+6. **No silent substitution.** Every device placement, fallback preference, and model selection is explicit in configuration. Missing files or conflicting links mark only the affected recipe unavailable with an actionable reason.
+7. **Zero machine specifics in public defaults.** Local usernames, hostnames, GPU UUIDs, private model paths, and tokens live only in ignored `config/host.local.json`, `recipes.local/`, or `.env`.
+
+---
+
+## 2. Repository & Configuration Layout
+
+```text
+model-service/
+├── config/
+│   ├── host.json               # Public default host config (single GPU + CPU)
+│   └── host.local.json         # Ignored private host config (selected via BACKEND_CONFIG / --config)
+├── recipes/                    # Shipped reusable recipe templates
+│   ├── llm/
+│   │   ├── qwen3.8-27b.json
+│   │   └── qwen3.8-27b-moe.json
+│   ├── sd/
+│   │   ├── qwen-image-21.json
+│   │   └── qwen-image-21-turbo.json
+│   ├── audio/
+│   │   └── lfm3-audio.json
+│   ├── pe/
+│   │   └── qwen-enhancer.json
+│   ├── http/
+│   │   └── whisper-server.json
+│   └── cli/
+│       └── realesrgan-x4.json
+├── recipes.local/              # Ignored private/experimental recipes
+└── docs/
+    └── config-v2.md
+```
+
+**Configuration selection precedence:**
+1. CLI flag `--config <path>`
+2. Environment variable `MODEL_SERVICE_CONFIG` (or `BACKEND_CONFIG` alias)
+3. Default `config/host.json` relative to repository root
+
+Config files are **complete host definitions**, not layered overlays on `host.json`. Composition happens through `enable` referencing reusable recipe templates from `recipeDirs`.
+
+---
+
+## 3. Host Configuration (`config/host.json`)
+
+### 3.1 Single-GPU + CPU Example (Public Default)
+
+```json
+{
+  "schemaVersion": 2,
+  "dataRoot": "data/model-service",
+  "modelsDir": "models",
+  "recipeDirs": ["recipes", "recipes.local"],
+
+  "listen": {
+    "host": "127.0.0.1",
+    "port": 8095,
+    "extraHosts": [],
+    "allowedOrigins": []
+  },
+
+  "binaries": {
+    "llama": "llama-server",
+    "sd": "sd-server",
+    "realesrgan": "realesrgan-ncnn-vulkan"
+  },
+
+  "slots": {
+    "dir": "/dev/shm/model-service/slots",
+    "maxMiB": 8192
+  },
+
+  "isolation": {
+    "mode": "systemd-scope",
+    "defaults": {
+      "ioWeight": 100
+    }
+  },
+
+  "devices": {
+    "gpu0": {
+      "kind": "gpu",
+      "uuid": "0",
+      "reserveMiB": 512,
+      "home": "qwen3.8",
+      "fallback": null,
+      "freedMs": 10000,
+      "freeMs": 5000
+    },
+    "cpu": {
+      "kind": "cpu",
+      "reserveMiB": 8192,
+      "cpus": "12-19",
+      "memoryHighMiB": 24576,
+      "home": "audio-cpu",
+      "freedMs": 10000,
+      "freeMs": 5000
+    }
+  },
+
+  "policy": {
+    "exclusivity": {
+      "mode": "single-client",
+      "onConflict": "reject",
+      "idleReleaseMs": 120000,
+      "exemptClients": ["modelctl", "healthcheck"]
+    },
+    "scheduler": {
+      "holdMs": 15000,
+      "holdRemoteMs": 600000,
+      "overlapRemotePrewarm": true,
+      "maxStreak": { "interactive": 8, "batch": 32 },
+      "chatLingerMs": 5000,
+      "idleReturnMs": 90000,
+      "pollBackoffMs": [25, 50, 100, 200]
+    },
+    "timeouts": {
+      "chatDeadlineMs": 1800000,
+      "chatStallMs": 300000,
+      "drainTimeoutMs": 120000
+    },
+    "limits": {
+      "maxQueuedTasks": 64,
+      "blobMaxBytes": 209715200,
+      "maxImagePixels": 67108864,
+      "retentionDays": 7,
+      "diskFloorMiB": 20480
+    }
+  },
+
+  "runtimes": {
+    "sd-main": {
+      "adapter": "sd",
+      "binary": "sd",
+      "devices": ["gpu0"],
+      "backend": "cuda0",
+      "readyTimeoutMs": 120000,
+      "renderTimeoutMs": 600000,
+      "args": []
+    },
+    "audio-cpu": {
+      "adapter": "llama-router",
+      "binary": "llama",
+      "devices": ["cpu"],
+      "readyTimeoutMs": 60000,
+      "loadTimeoutMs": 120000
+    }
+  },
+
+  "enable": {
+    "qwen3.8": {
+      "recipe": "llm/qwen3.8-27b",
+      "devices": ["gpu0"],
+      "slots": {
+        "count": 2,
+        "window": "shared",
+        "sideReserve": 16384,
+        "routing": "tools-on-0",
+        "persist": { "slot": 0, "skipIfClean": true }
+      }
+    },
+    "qwen-image-21": {
+      "recipe": "sd/qwen-image-21",
+      "runtime": "sd-main"
+    },
+    "qwen-image-21-turbo": {
+      "recipe": "sd/qwen-image-21-turbo",
+      "runtime": "sd-main"
+    },
+    "lfm3": {
+      "recipe": "audio/lfm3-audio",
+      "runtime": "audio-cpu",
+      "residency": "pinned"
+    },
+    "pe-qwen": {
+      "recipe": "pe/qwen-enhancer",
+      "devices": ["gpu1", "gpu0"],
+      "devicePolicy": "first-configured",
+      "slots": { "count": 1, "persist": "none" }
+    }
+  },
+
+  "endpoints": {
+    "openai": {
+      "chat": {
+        "qwen3.8-27b": "qwen3.8",
+        "pe-qwen": "pe-qwen"
+      },
+      "stt": { "lfm3": "lfm3" },
+      "tts": { "lfm3": "lfm3" }
+    },
+    "upstream": {
+      "sd": "sd-main"
+    },
+    "roles": {
+      "judge": "qwen3.8",
+      "ground": "qwen3.8"
+    }
+  }
+}
+```
+
+### 3.2 Two-GPU Delta (How a User Moves Audio + PE to `gpu1`)
+
+On a 2-GPU machine, the user adds `gpu1` under `devices`, attaches an `aux-gpu1` runtime to `gpu1`, and points `lfm3` and `pe-qwen` at it—without touching any recipe file:
+
+```json
+"devices": {
+  "gpu0": { "kind": "gpu", "uuid": "GPU-...", "reserveMiB": 512, "home": "qwen3.8" },
+  "gpu1": { "kind": "gpu", "uuid": "GPU-...", "reserveMiB": 512, "home": "aux-gpu1" }
+},
+"runtimes": {
+  "sd-main": { "adapter": "sd", "binary": "sd", "devices": ["gpu0"], "backend": "cuda0" },
+  "aux-gpu1": { "adapter": "llama-router", "binary": "llama", "devices": ["gpu1"] }
+},
+"enable": {
+  "lfm3": { "recipe": "audio/lfm3-audio", "runtime": "aux-gpu1", "residency": "pinned" },
+  "pe-qwen": { "recipe": "pe/qwen-enhancer", "runtime": "aux-gpu1", "residency": "swap" }
+}
+```
+
+### 3.3 Large CPU-Offloaded MoE Model Delta
+
+To prevent a CPU-offloaded MoE model from colliding with CPU audio or OOM-ing host RAM, the enabled entry claims both `gpu0` and `cpu` (or declares explicit cgroup bounds):
+
+```json
+"big-moe": {
+  "recipe": "llm/qwen3.8-27b-moe",
+  "devices": ["gpu0", "cpu"],
+  "devicePolicy": "all",
+  "isolation": {
+    "mode": "systemd-scope",
+    "allowedCpus": "0-15",
+    "memoryHighMiB": 49152,
+    "memoryMaxMiB": 57344
+  },
+  "args": ["--n-cpu-moe", "24"],
+  "slots": { "count": 1, "persist": "none" }
+}
+```
+
+Because `big-moe` claims `["gpu0", "cpu"]`, the scheduler stops any engine running on `gpu0` **and** `audio-cpu` on `cpu` before starting `big-moe`, and enforces `MemoryHigh`/`MemoryMax` via cgroup v2.
+
+---
+
+## 4. Placement Semantics (`devices` & `devicePolicy`)
+
+Every standalone engine (under `runtimes` or `enable`) declares:
+
+- `devices`: non-empty list of device IDs from `host.devices`.
+- `devicePolicy`:
+  - `"all"` *(default)*: every listed device must exist in `host.devices`, and the engine claims all of them atomically (for 2-GPU tensor splits or GPU+CPU MoE models).
+  - `"first-configured"`: resolves at startup to the first listed device that exists in `host.devices` (e.g., `["gpu1", "gpu0"]` resolves to `gpu1` on a 2-GPU host and `gpu0` on a 1-GPU host). Startup logs the resolved binding explicitly.
+
+**Logical CPU partitioning:** An operator with enough cores and RAM may declare multiple disjoint CPU devices (e.g., `cpu-llm` with `cpus: "0-11"` and `cpu-audio` with `cpus: "12-19"`). Startup validates that disjoint CPU devices do not share core indices, and warns if a GPU profile's `--cpu-range` / `allowedCpus` overlaps another CPU device.
+
+---
+
+## 5. Recipe Schemas (5 Adapter Archetypes)
+
+All recipes share these common fields:
+- `adapter`: `"llama" | "llama-router-model" | "sd-recipe" | "http" | "cli"`
+- `files`: map of logical file keys → `ModelRef` (`"hf://org/repo/exact-file"`, `{ "source": "...", "revision": "...", "companions": [...], "name": "..." }`, or absolute local path in private recipes).
+- `requires` *(optional)*: list of other recipe keys needed by this recipe.
+
+### 5.1 `llama` (Single-Model `llama-server`)
+
+```json
+{
+  "adapter": "llama",
+  "binary": "llama",
+  "name": "Qwen3.8-27B",
+  "files": {
+    "model": "hf://ggml-org/Qwen3.8-27B-GGUF/Qwen3.8-27B-Q4_K_M.gguf",
+    "mmproj": "hf://ggml-org/Qwen3.8-27B-GGUF/mmproj-Qwen3.8-27B-BF16.gguf"
+  },
+  "context": 65536,
+  "ctxCheckpoints": 8,
+  "args": ["-ngl", "99", "--jinja"],
+  "input": ["text", "image"],
+  "tools": true,
+  "thinking": {
+    "budgetTokens": 1024,
+    "budgetMessage": "\nTime is up. Give the final answer now.\n"
+  },
+  "defaults": {
+    "slots": { "count": 1, "persist": "none" },
+    "readyTimeoutMs": 120000
+  }
+}
+```
+
+**Slot & KV persistence options (overridable in `host.json` under `enable.<id>.slots`):**
+- `count`: integer ≥ 1 (default `1`).
+- `window`: `"shared"` (`-kvu --no-cache-idle-slots`, default when `count > 1`) or `"split"` (`--kv-unified-per-slot <perSlot>`).
+- `sideReserve`: tokens subtracted from advertised context when `window: "shared"` and `count > 1`.
+- `perSlot`: required when `window: "split"`.
+- `routing`: `"none"` (default when `count === 1`) or `"tools-on-0"` (`SlotBook`: tool-bearing session owns slot 0; side/judge/no-tool calls run on slot 1).
+- `persist`: `"none"` (default — no `--slot-save-path`, nothing written on stop) **or** `{ "slot": 0, "skipIfClean": true }`.
+  - When `skipIfClean: true`, the adapter skips `saveSlot0` if no generation touched slot 0 since its last save or restore.
+  - Slot files are fingerprinted by `(model, mmproj, binary, effective args)` so stale files are never restored.
+
+### 5.2 `llama-router-model` (Model Inside a `llama-router` Runtime)
+
+```json
+{
+  "adapter": "llama-router-model",
+  "files": {
+    "model": "hf://LiquidAI/LFM3-Audio-2B-GGUF/LFM3-Audio-2B-Q4_K_M.gguf",
+    "mmproj": "hf://LiquidAI/LFM3-Audio-2B-GGUF/mmproj-LFM3-Audio-2B-Q8_0.gguf"
+  },
+  "ctxSize": 8192,
+  "capabilities": {
+    "chat": false,
+    "stt": { "maxSeconds": 300 },
+    "tts": {
+      "voices": ["female", "male"],
+      "defaultVoice": "female",
+      "maxChars": 400,
+      "sampleRate": 24000,
+      "streaming": true,
+      "request": { "lang": "en" }
+    }
+  }
+}
+```
+
+Attached in `host.json` with `"runtime": "<llama-router-id>"` and `"residency": "pinned" | "swap"`.
+- Multiple `llama-router` runtimes may exist on different devices (e.g., `audio-cpu` on `cpu` and `pe-gpu1` on `gpu1`).
+- Each router runs with `--no-models-autoload --models-max 0`; `model-service` controls load/unload explicitly so pinned models are never evicted.
+
+### 5.3 `sd-recipe` (Diffusion Recipe Inside an `sd` Runtime)
+
+```json
+{
+  "adapter": "sd-recipe",
+  "sdRecipe": "qwen-image-21",
+  "files": {
+    "diffusion_model": "hf://Comfy-Org/Qwen-Image-2.1/diffusion_models/qwen_image_2.1_int8_convrot.safetensors",
+    "llm": "hf://Qwen/Qwen3-VL-8B-Instruct-GGUF/Qwen3VL-8B-Instruct-Q4_K_M.gguf",
+    "llm_vision": "hf://Qwen/Qwen3-VL-8B-Instruct-GGUF/mmproj-Qwen3VL-8B-Instruct-F16.gguf",
+    "vae": "hf://Comfy-Org/Qwen-Image-2.1/vae/qwen_image_2.1_vae_bf16.safetensors"
+  },
+  "sample": { "sample_method": "euler", "sample_steps": 40, "guidance": { "txt_cfg": 6 } },
+  "limits": { "maxPixels": 1048576, "maxInputImages": 10 },
+  "modes": ["generate", "edit"],
+  "enhancer": { "family": "qwen", "default": false }
+}
+```
+
+All `sd-recipe` entries sharing one `sd` runtime reuse the same running `sd-server` process (0 ms process switch between recipes).
+
+### 5.4 `http` (Generic Managed HTTP Engine)
+
+For any local HTTP inference server (vLLM, whisper-server, audio.cpp, ComfyUI, embedding/rerank servers, custom Python FastAPI services):
+
+```json
+{
+  "adapter": "http",
+  "binary": "whisper-server",
+  "files": {
+    "model": "hf://ggerganov/whisper.cpp/ggml-large-v3-turbo.bin"
+  },
+  "command": ["--model", "{file:model}", "--host", "127.0.0.1", "--port", "{port}"],
+  "env": {},
+  "health": {
+    "path": "/health",
+    "expectStatus": 200,
+    "timeoutMs": 60000
+  },
+  "protocols": ["upstream", "openai-stt"],
+  "readyTimeoutMs": 60000
+}
+```
+
+- Substitutes `{port}`, `{file:<key>}`, `{fileDir:<key>}`, `{dataRoot}` safely (argv array, never shell-interpolated).
+- Always accessible via `/upstream/<endpoint-id>/*` under scheduler lease control, plus any declared standard protocol translator (`openai-chat`, `openai-embeddings`, `openai-stt`, `openai-tts`, `openai-images`).
+
+### 5.5 `cli` (One-Shot Task CLI Engine)
+
+For standalone tools that do not run as HTTP daemons (upscalers, video generators, OCR, Python/`uv` scripts):
+
+```json
+{
+  "adapter": "cli",
+  "binary": "realesrgan",
+  "files": {
+    "weights": "hf://.../realesrgan-x4plus.bin"
+  },
+  "inputs": {
+    "image": { "kind": "blob", "required": true },
+    "scale": { "kind": "integer", "enum": [2, 4], "default": 4 }
+  },
+  "outputs": {
+    "image": { "kind": "blob", "path": "{work}/out.png" }
+  },
+  "command": [
+    "-i", "{input:image}",
+    "-o", "{work}/out.png",
+    "-s", "{input:scale}",
+    "-m", "{fileDir:weights}"
+  ],
+  "timeoutMs": 120000
+}
+```
+
+- Runs under a device lease via `POST /api/tasks`.
+- Blob inputs are passed as **immutable read-only filesystem paths** (no base64 encoding/decoding overhead).
+- Outputs written inside `{work}` are ingested into the content-addressed blob store before releasing the device lease; `{work}` is deleted afterward.
+
+---
+
+## 6. Isolation Modes (`direct`, `systemd-scope`, `container`)
+
+Configured globally under `isolation` in `host.json` and overridable per `runtime` or `enable` entry.
+
+| Mode | Fields | Behavior |
+|---|---|---|
+| `"direct"` | `allowedCpus` (via `taskset -c`) | Spawns in a detached process group (`proc.ts`) with kernel start-time PID identity. Zero systemd/container requirement; ideal for tests. |
+| `"systemd-scope"` *(recommended)* | `allowedCpus`, `cpuWeight`, `memoryHighMiB`, `memoryMaxMiB`, `ioWeight` | Launches via `systemd-run --user --scope --unit=model-service-<id> ...`. Enforces cgroup v2 CPU/RAM ceilings (preventing desktop OOMs during CPU-offloaded MoE runs) and guarantees full cgroup teardown on stop. |
+| `"container"` | `runtime` (`"podman"` \| `"docker"`), `image`, `network` (`"none"` \| `"host"` \| port map), `mounts`, `gpuPassthrough`, `memoryMaxMiB`, `cpus` | Runs engine inside an isolated container with `<modelsDir>` mounted read-only, passing only the assigned GPU UUIDs (`--gpus device=<uuid>`). Ideal for messy Python/CUDA stacks without polluting the host. |
+
+---
+
+## 7. Single-Client Exclusivity Policy
+
+Configured under `policy.exclusivity`:
+
+- `mode: "single-client" | "shared"`
+- `onConflict: "reject"` (returns HTTP `503` in standard OpenAI error shape naming the active client, held devices, and idle age)
+- `idleReleaseMs`: automatic release after inactivity (default `120000` ms)
+- `exemptClients`: admin/monitoring clients that never claim or conflict with exclusivity
+
+**Client identification precedence:**
+1. Explicit `X-Client-Id` header (used by Studio, `art`, `studio-run`),
+2. Client name bound to a configured bearer token (e.g., distinct local token per harness such as `hermes` vs `studio`),
+3. Fallback `"anonymous:<client-hint>"`.
+
+**Explicit release:**
+- `POST /api/client/release` (called by Studio on graceful shutdown), or
+- `modelctl release` from the terminal.
+
+---
+
+## 8. Endpoints & Extensions
+
+The `endpoints` block decouples public API names from internal enabled recipe IDs:
+
+- `endpoints.openai.chat`: maps OpenAI `model` IDs (and optional aliases) → enabled `llama` or `http` IDs.
+- `endpoints.openai.embeddings`: maps embedding model IDs → enabled IDs.
+- `endpoints.openai.stt` / `tts`: maps audio IDs → enabled `llama-router-model` or `http` IDs.
+- `endpoints.openai.images`: optional thin OpenAI `/v1/images/generations` bindings → enabled `sd-recipe` IDs.
+- `endpoints.upstream`: maps `/upstream/<name>/*` → enabled `runtime` or `http`/`llama` IDs (acquires scheduler lease, loads engine if needed, proxies raw HTTP).
+- `endpoints.roles`: optional metadata hints advertised via `GET /api/registry` (e.g., `judge`, `ground`).
+- Single-step async tasks (`POST /api/tasks`) execute any enabled `sd-recipe` or `cli` recipe with durable SQLite state, idempotency keys, blob inputs/outputs, and `sessionId` eager return.
+- **Future extensibility (no breaking changes):** Multi-step server-side DAGs (`POST /api/dags`) can be added later as a purely additive module layered over `Scheduler` (which retains internal `deps?: string[]`), `Blobs`, and `Store`.
+
+---
+
+## 9. Validation & Startup Safety Rules
+
+1. **Structural validation (hard fail at startup):**
+   - `schemaVersion === 2`; unknown top-level keys rejected.
+   - Every `enable.<id>.recipe` resolves in `recipeDirs`; every `runtime` and `endpoints.*` target exists in `runtimes`/`enable`.
+   - `devicePolicy: "all"` requires every listed device to exist in `devices`; `"first-configured"` requires at least one to exist.
+   - Owned flags (`--port`, `--host`, `--api-key`, `--slot-save-path`, `-np`, `-m`, `--model-dir`, `--auto-fit`, etc.) are rejected if supplied in user `args`.
+   - `slots.routing: "tools-on-0"` requires `slots.count >= 2`.
+   - `isolation.mode: "systemd-scope"` verifies `systemd-run --user` availability at startup; `"container"` verifies the configured container runtime.
+2. **Machine availability checks (per-recipe degraded marking, never crashes startup):**
+   - Binary executability, canonical model files, HF 40-char commit-pin provenance checks, and `derived/sdroot/` hard-link integrity are verified offline per enabled recipe.
+   - Missing or conflicting files mark *only* the affected enabled IDs unavailable in `GET /v1/models` and `GET /api/registry` with the exact remediation command (`model-service models check <id>`).
+3. **Model installer integration:**
+   - `npm run models -- list` lists all enabled recipes (and available templates in `recipes/`).
+   - `npm run models -- check` / `install` defaults to all entries in `host.json`'s `enable` block (replacing the separate `install` array, while still accepting explicit IDs on the command line).
+   - Preserves `.model-install.lock`, singleton running-backend check, cross-filesystem hard-link preflight, and zero automatic overwrites.

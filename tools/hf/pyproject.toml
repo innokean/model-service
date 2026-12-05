@@ -1,0 +1,8 @@
+[project]
+name = "model-service-hf"
+version = "0.1.0"
+description = "Isolated Hugging Face CLI environment for model-service downloads"
+requires-python = ">=3.12"
+dependencies = [
+    "huggingface-hub>=1.0.0",
+]

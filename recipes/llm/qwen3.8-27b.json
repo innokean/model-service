@@ -1,0 +1,25 @@
+{
+  "adapter": "llama",
+  "binary": "llama",
+  "name": "Qwen3.8-27B",
+  "files": {
+    "model": "hf://ggml-org/Qwen3.8-27B-GGUF/Qwen3.8-27B-Q4_K_M.gguf",
+    "mmproj": "hf://ggml-org/Qwen3.8-27B-GGUF/mmproj-Qwen3.8-27B-BF16.gguf"
+  },
+  "context": 65536,
+  "ctxCheckpoints": 8,
+  "args": ["-ngl", "99", "--jinja"],
+  "input": ["text", "image"],
+  "tools": true,
+  "thinking": {
+    "budgetTokens": 1024,
+    "budgetMessage": "\nTime is up. Give the final answer now.\n"
+  },
+  "defaults": {
+    "slots": {
+      "count": 1,
+      "persist": "none"
+    },
+    "readyTimeoutMs": 120000
+  }
+}

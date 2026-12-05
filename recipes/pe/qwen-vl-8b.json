@@ -1,0 +1,21 @@
+{
+  "adapter": "llama",
+  "binary": "llama",
+  "name": "Qwen3-VL-8B-Enhancer",
+  "files": {
+    "model": "hf://Qwen/Qwen3-VL-8B-Instruct-GGUF/Qwen3VL-8B-Instruct-Q4_K_M.gguf",
+    "mmproj": "hf://Qwen/Qwen3-VL-8B-Instruct-GGUF/mmproj-Qwen3VL-8B-Instruct-F16.gguf"
+  },
+  "context": 32768,
+  "ctxCheckpoints": 0,
+  "args": ["-ngl", "99", "--jinja"],
+  "input": ["text", "image"],
+  "tools": false,
+  "defaults": {
+    "slots": {
+      "count": 1,
+      "persist": "none"
+    },
+    "readyTimeoutMs": 120000
+  }
+}

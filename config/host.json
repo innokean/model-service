@@ -1,0 +1,138 @@
+{
+  "schemaVersion": 2,
+  "dataRoot": "data/model-service",
+  "modelsDir": "models",
+  "recipeDirs": ["recipes", "recipes.local"],
+  "listen": {
+    "host": "127.0.0.1",
+    "port": 8095,
+    "extraHosts": [],
+    "allowedOrigins": []
+  },
+  "binaries": {
+    "llama": "llama-server",
+    "sd": "sd-server"
+  },
+  "isolation": {
+    "mode": "systemd-scope",
+    "defaults": {
+      "ioWeight": 100
+    }
+  },
+  "devices": {
+    "gpu0": {
+      "kind": "gpu",
+      "uuid": "0",
+      "reserveMiB": 512,
+      "home": "qwen3.8",
+      "freedMs": 10000,
+      "freeMs": 5000
+    },
+    "cpu": {
+      "kind": "cpu",
+      "reserveMiB": 8192,
+      "home": "audio-cpu",
+      "freedMs": 10000,
+      "freeMs": 5000
+    }
+  },
+  "policy": {
+    "exclusivity": {
+      "mode": "single-client",
+      "onConflict": "reject",
+      "idleReleaseMs": 120000,
+      "exemptClients": ["modelctl", "healthcheck"]
+    },
+    "scheduler": {
+      "holdMs": 15000,
+      "holdRemoteMs": 600000,
+      "overlapRemotePrewarm": true,
+      "maxStreak": {
+        "interactive": 8,
+        "batch": 32
+      },
+      "chatLingerMs": 5000,
+      "idleReturnMs": 90000,
+      "pollBackoffMs": [25, 50, 100, 200]
+    },
+    "timeouts": {
+      "chatDeadlineMs": 1800000,
+      "chatStallMs": 300000,
+      "drainTimeoutMs": 120000
+    },
+    "limits": {
+      "maxQueuedTasks": 64,
+      "blobMaxBytes": 209715200,
+      "maxImagePixels": 67108864,
+      "retentionDays": 7,
+      "diskFloorMiB": 20480
+    }
+  },
+  "runtimes": {
+    "sd-main": {
+      "adapter": "sd",
+      "binary": "sd",
+      "devices": ["gpu0"],
+      "backend": "cuda0",
+      "readyTimeoutMs": 120000,
+      "renderTimeoutMs": 600000,
+      "args": []
+    },
+    "audio-cpu": {
+      "adapter": "llama-router",
+      "binary": "llama",
+      "devices": ["cpu"],
+      "readyTimeoutMs": 60000,
+      "loadTimeoutMs": 120000
+    }
+  },
+  "enable": {
+    "qwen3.8": {
+      "recipe": "llm/qwen3.8-27b",
+      "devices": ["gpu0"],
+      "slots": {
+        "count": 2,
+        "window": "shared",
+        "sideReserve": 16384,
+        "routing": "tools-on-0",
+        "persist": {
+          "slot": 0,
+          "skipIfClean": true
+        }
+      }
+    },
+    "qwen-image-21": {
+      "recipe": "sd/qwen-image-21",
+      "runtime": "sd-main"
+    },
+    "qwen-image-21-turbo": {
+      "recipe": "sd/qwen-image-21-turbo",
+      "runtime": "sd-main"
+    },
+    "lfm3": {
+      "recipe": "audio/lfm3-audio",
+      "runtime": "audio-cpu",
+      "residency": "pinned"
+    }
+  },
+  "endpoints": {
+    "openai": {
+      "chat": {
+        "qwen3.8-27b": "qwen3.8"
+      },
+      "stt": {
+        "lfm3": "lfm3"
+      },
+      "tts": {
+        "lfm3": "lfm3"
+      }
+    },
+    "upstream": {
+      "sd": "sd-main"
+    },
+    "roles": {
+      "judge": "qwen3.8",
+      "ground": "qwen3.8"
+    }
+  }
+}

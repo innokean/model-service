@@ -1,0 +1,16 @@
+{
+  "adapter": "http",
+  "binary": "whisper-server",
+  "files": {
+    "model": "hf://ggerganov/whisper.cpp/ggml-large-v3-turbo.bin"
+  },
+  "command": ["--model", "{file:model}", "--host", "127.0.0.1", "--port", "{port}"],
+  "env": {},
+  "health": {
+    "path": "/health",
+    "expectStatus": 200,
+    "timeoutMs": 60000
+  },
+  "protocols": ["upstream", "openai-stt"],
+  "readyTimeoutMs": 60000
+}

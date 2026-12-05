@@ -1,0 +1,26 @@
+{
+  "adapter": "sd-recipe",
+  "sdRecipe": "qwen-image-21",
+  "files": {
+    "diffusion_model": "hf://Comfy-Org/Qwen-Image-2.1/diffusion_models/qwen_image_2.1_int8_convrot.safetensors",
+    "llm": "hf://Qwen/Qwen3-VL-8B-Instruct-GGUF/Qwen3VL-8B-Instruct-Q4_K_M.gguf",
+    "llm_vision": "hf://Qwen/Qwen3-VL-8B-Instruct-GGUF/mmproj-Qwen3VL-8B-Instruct-F16.gguf",
+    "vae": "hf://Comfy-Org/Qwen-Image-2.1/vae/qwen_image_2.1_vae_bf16.safetensors"
+  },
+  "sample": {
+    "sample_method": "euler",
+    "sample_steps": 40,
+    "guidance": {
+      "txt_cfg": 6
+    }
+  },
+  "limits": {
+    "maxPixels": 1048576,
+    "maxInputImages": 10
+  },
+  "modes": ["generate", "edit"],
+  "enhancer": {
+    "family": "qwen",
+    "default": false
+  }
+}
