@@ -2,12 +2,29 @@ import { spawn } from "node:child_process";
 import { mkdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import type { Blobs } from "../blobs.ts";
-import type { DeviceSpec, IsolationSpec, ResolvedConfig } from "../config/types.ts";
+import type {
+  DeviceSpec,
+  IsolationSpec,
+  ResolvedConfig,
+} from "../config/types.ts";
 import type { Log } from "../log.ts";
 import type { Store } from "../store.ts";
-import { buildLaunch, stopIsolated } from "./isolation.ts";
+import {
+  buildLaunch,
+  ownerMarker,
+  stopIsolated,
+  type Mount,
+  type OwnerMarker,
+} from "./isolation.ts";
 import type { GpuProbe } from "./nvidia.ts";
-import { backoffDelay, groupAlive, logTail, sleep, spawnGroup, type ProcRecord } from "./proc.ts";
+import {
+  backoffDelay,
+  groupAlive,
+  logTail,
+  sleep,
+  spawnGroup,
+  type ProcRecord,
+} from "./proc.ts";
 
 export type EngineKind = "llama" | "llama-router" | "sd" | "http";
 
@@ -38,7 +55,12 @@ export interface SaveResult {
 }
 
 export interface CliRunResult {
-  outputs: Record<string, { kind: "blob"; sha: string; bytes: number } | { kind: "json"; value: unknown } | { kind: "text"; value: string }>;
+  outputs: Record<
+    string,
+    | { kind: "blob"; sha: string; bytes: number }
+    | { kind: "json"; value: unknown }
+    | { kind: "text"; value: string }
+  >;
   durationMs: number;
   logTail?: string;
 }
@@ -56,7 +78,11 @@ export interface EngineManager {
   saveState(inst: Instance): Promise<SaveResult>;
   restoreState(inst: Instance): Promise<number>;
   unloadModel(inst: Instance, modelId: string): Promise<void>;
-  runCli(entryId: string, inputs: Record<string, unknown>, signal?: AbortSignal): Promise<CliRunResult>;
+  runCli(
+    entryId: string,
+    inputs: Record<string, unknown>,
+    signal?: AbortSignal,
+  ): Promise<CliRunResult>;
   memory(device: DeviceSpec, own: Instance | null): Promise<MemoryState>;
   warmPageCache(files: string[]): void;
 }
@@ -90,14 +116,55 @@ function pgidOf(pid: number): number | null {
   }
 }
 
+function cgroupOf(pid: number): string | null {
+  try {
+    return readFileSync(`/proc/${pid}/cgroup`, "utf8");
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Whether `pid` belongs to the engine described by `marker`. A PID that vanished between the
+ * nvidia-smi snapshot and this check counts as own: it cannot block a device any more.
+ */
+export function ownsPid(
+  marker: OwnerMarker | null,
+  pid: number,
+  read = { pgidOf, cgroupOf },
+): boolean {
+  if (!marker) return false;
+  if (marker.kind === "pgid") {
+    const pgid = read.pgidOf(pid);
+    return pgid === null || pgid === marker.pgid;
+  }
+  const cg = read.cgroupOf(pid);
+  if (cg === null) return true;
+  return cg
+    .split("\n")
+    .some((line) =>
+      line
+        .split("/")
+        .some(
+          (seg) => seg === marker.needle || seg.includes(`-${marker.needle}.`),
+        ),
+    );
+}
+
 /** MemAvailable from /proc/meminfo, in MiB. */
-export function memAvailableMiB(meminfo = readFileSync("/proc/meminfo", "utf8")): number {
+export function memAvailableMiB(
+  meminfo = readFileSync("/proc/meminfo", "utf8"),
+): number {
   const m = /^MemAvailable:\s+(\d+) kB/m.exec(meminfo);
   if (!m) throw new Error("/proc/meminfo has no MemAvailable");
   return Math.floor(Number(m[1]) / 1024);
 }
 
-export async function probeDeviceMemory(device: DeviceSpec, own: Instance | null, probe: GpuProbe): Promise<MemoryState> {
+export async function probeDeviceMemory(
+  device: DeviceSpec,
+  own: Instance | null,
+  probe: GpuProbe,
+): Promise<MemoryState> {
   if (device.kind === "cpu") {
     const avail = memAvailableMiB();
     const short = avail < device.reserveMiB;
@@ -105,17 +172,21 @@ export async function probeDeviceMemory(device: DeviceSpec, own: Instance | null
       usedMiB: short ? device.reserveMiB + 1 : 0,
       foreignPids: [],
       ownPids: own && groupAlive(own.proc.pid) ? [own.proc.pid] : [],
-      ...(short ? { note: `only ${avail} MiB of host RAM available, below the ${device.reserveMiB} MiB reserve` } : {}),
+      ...(short
+        ? {
+            note: `only ${avail} MiB of host RAM available, below the ${device.reserveMiB} MiB reserve`,
+          }
+        : {}),
     };
   }
   const snap = (await probe.snapshot()).get(device.uuid);
-  if (!snap) throw new Error(`nvidia-smi does not list ${device.id} (${device.uuid})`);
-  const ownPgid = own?.proc.pid ?? null;
+  if (!snap)
+    throw new Error(`nvidia-smi does not list ${device.id} (${device.uuid})`);
+  const marker = own ? await ownerMarker(own.proc) : null;
   const ownPids: number[] = [];
   const foreignPids: number[] = [];
   for (const a of snap.apps) {
-    const pgid = pgidOf(a.pid);
-    (pgid === null || pgid === ownPgid ? ownPids : foreignPids).push(a.pid);
+    (ownsPid(marker, a.pid) ? ownPids : foreignPids).push(a.pid);
   }
   return { usedMiB: snap.usedMiB, foreignPids, ownPids };
 }
@@ -130,7 +201,9 @@ export async function spawnAndWait(
     env: Record<string, string>;
     deviceIds: string[];
     isolation: IsolationSpec;
-    mounts?: { host: string; container: string; readonly?: boolean }[];
+    mounts?: Mount[];
+    /** Host paths the engine reads; container mode mounts those outside modelsDir (see `launchFiles`). */
+    files?: string[];
     timeoutMs: number;
     baseUrl: string;
     ready: (baseUrl: string) => Promise<boolean>;
@@ -148,6 +221,7 @@ export async function spawnAndWait(
     isolation: o.isolation,
     modelsDir: ctx.cfg.modelsDir,
     mounts: o.mounts,
+    files: o.files,
   });
   const { rec, exited } = spawnGroup({
     name: o.name,
@@ -168,14 +242,18 @@ export async function spawnAndWait(
   while (Date.now() < deadline) {
     if (exitReason !== undefined) {
       ctx.store.dropEngine(o.key);
-      throw new StartError(`${o.name} exited during startup (${exitReason}):\n${logTail(logFile)}`);
+      throw new StartError(
+        `${o.name} exited during startup (${exitReason}):\n${logTail(logFile)}`,
+      );
     }
     if (await o.ready(o.baseUrl).catch(() => false)) return { rec, exited };
     await sleep(backoffDelay(attempt++, schedule));
   }
   await stopIsolated(rec).catch(() => {});
   ctx.store.dropEngine(o.key);
-  throw new StartError(`${o.name} not ready after ${o.timeoutMs} ms:\n${logTail(logFile)}`);
+  throw new StartError(
+    `${o.name} not ready after ${o.timeoutMs} ms:\n${logTail(logFile)}`,
+  );
 }
 
 /** Fire-and-forget page-cache warming for home weights so restarts after swaps read from RAM. */

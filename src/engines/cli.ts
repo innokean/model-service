@@ -1,7 +1,7 @@
 import { mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { SHA } from "../blobs.ts";
-import { expandCommand } from "../config/loader.ts";
+import { expandCommand, launchFiles } from "../config/loader.ts";
 import { inside } from "../config/paths.ts";
 import type { CliInputDef, EnabledCli } from "../config/types.ts";
 import type { AdapterContext, CliRunResult } from "./adapter.ts";
@@ -101,6 +101,7 @@ export async function runCliEntry(
     isolation: entry.isolation,
     modelsDir: ctx.cfg.modelsDir,
     mounts,
+    files: launchFiles(ctx.cfg, engineKey),
   });
 
   const t0 = Date.now();

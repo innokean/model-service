@@ -1,4 +1,4 @@
-import { sdArgs } from "../config/loader.ts";
+import { launchFiles, sdArgs } from "../config/loader.ts";
 import type { SdRuntimeSpec } from "../config/types.ts";
 import { EngineHungError, spawnAndWait, StartError, type AdapterContext, type Instance } from "./adapter.ts";
 import { stopIsolated } from "./isolation.ts";
@@ -104,6 +104,7 @@ export async function startSd(ctx: AdapterContext, rt: SdRuntimeSpec): Promise<I
     env: rt.env,
     deviceIds: rt.devices,
     isolation: rt.isolation,
+    files: launchFiles(ctx.cfg, engineKey),
     timeoutMs: rt.readyTimeoutMs,
     baseUrl,
     ready: async (u) => (await fetch(`${u}/sdcpp/v1/models/status`)).ok,

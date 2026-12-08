@@ -450,7 +450,7 @@ Configured globally under `isolation` in `host.json` and overridable per `runtim
 |---|---|---|
 | `"direct"` | `allowedCpus` (via `taskset -c`) | Spawns in a detached process group (`proc.ts`) with kernel start-time PID identity. Zero systemd/container requirement; ideal for tests. |
 | `"systemd-scope"` *(recommended)* | `allowedCpus`, `cpuWeight`, `memoryHighMiB`, `memoryMaxMiB`, `ioWeight` | Launches via `systemd-run --user --scope --unit=model-service-<id> ...`. Enforces cgroup v2 CPU/RAM ceilings (preventing desktop OOMs during CPU-offloaded MoE runs) and guarantees full cgroup teardown on stop. |
-| `"container"` | `runtime` (`"podman"` \| `"docker"`), `image`, `network` (`"none"` \| `"host"` \| port map), `mounts`, `gpuPassthrough`, `memoryMaxMiB`, `cpus` | Runs engine inside an isolated container with `<modelsDir>` mounted read-only, passing only the assigned GPU UUIDs (`--gpus device=<uuid>`). Ideal for messy Python/CUDA stacks without polluting the host. |
+| `"container"` | `runtime` (`"podman"` \| `"docker"`), `image`, `network` (`"none"` \| `"host"` \| port map), `mounts`, `gpuPassthrough`, `memoryMaxMiB`, `cpus` | Runs engine inside an isolated container with `<modelsDir>` mounted read-only, passing only the assigned GPU UUIDs (`--gpus device=<uuid>`). Model files, companions, and adapters outside `modelsDir` (absolute `local` sources, `sdRoot`, upscalers), and the targets of symlinks among them, get their directories bind-mounted read-only as well, so a recipe needs no `mounts` entry for them. GPU processes are attributed to the engine by the container's cgroup (`/proc/<pid>/cgroup` names the container ID), not by process group. Ideal for messy Python/CUDA stacks without polluting the host. |
 
 ---
 

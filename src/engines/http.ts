@@ -1,4 +1,4 @@
-import { expandCommand } from "../config/loader.ts";
+import { expandCommand, launchFiles } from "../config/loader.ts";
 import type { EnabledHttp } from "../config/types.ts";
 import { spawnAndWait, type AdapterContext, type Instance } from "./adapter.ts";
 import { freePort } from "./proc.ts";
@@ -27,6 +27,7 @@ export async function startHttp(ctx: AdapterContext, entry: EnabledHttp): Promis
     env: entry.env,
     deviceIds: entry.devices,
     isolation: entry.isolation,
+    files: launchFiles(ctx.cfg, engineKey),
     timeoutMs: Math.min(entry.readyTimeoutMs, entry.health.timeoutMs),
     baseUrl,
     ready: async (u) => {

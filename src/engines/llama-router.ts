@@ -1,7 +1,7 @@
 import { randomBytes } from "node:crypto";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { routerIni, routerModels } from "../config/loader.ts";
+import { launchFiles, routerIni, routerModels } from "../config/loader.ts";
 import type { EnabledLlamaRouterModel, LlamaRouterRuntimeSpec, ResolvedConfig } from "../config/types.ts";
 import { spawnAndWait, StartError, type AdapterContext, type Instance } from "./adapter.ts";
 import { stopIsolated } from "./isolation.ts";
@@ -108,6 +108,7 @@ export async function startLlamaRouter(ctx: AdapterContext, rt: LlamaRouterRunti
     env: rt.env,
     deviceIds: rt.devices,
     isolation: rt.isolation,
+    files: launchFiles(ctx.cfg, engineKey),
     mounts: [{ host: ini, container: ini, readonly: true }],
     timeoutMs: rt.readyTimeoutMs,
     baseUrl,

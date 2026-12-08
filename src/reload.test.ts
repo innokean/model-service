@@ -1,13 +1,20 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { launchFingerprint, parseHostConfig, reloadBlockers } from "./config/loader.ts";
+import {
+  launchFiles,
+  launchFingerprint,
+  parseHostConfig,
+  reloadBlockers,
+} from "./config/loader.ts";
 import { repoRoot } from "./config/paths.ts";
 import type { ResolvedConfig } from "./config/types.ts";
 import { noopLog } from "./log.ts";
 import { Reloader } from "./reload.ts";
 import { RejectedError } from "./scheduler/exclusivity.ts";
 
-function makeConfig(patch: (raw: Record<string, any>) => void = () => {}): ResolvedConfig {
+function makeConfig(
+  patch: (raw: Record<string, any>) => void = () => {},
+): ResolvedConfig {
   const raw: Record<string, any> = {
     schemaVersion: 2,
     dataRoot: "data/reload-test",
@@ -20,11 +27,24 @@ function makeConfig(patch: (raw: Record<string, any>) => void = () => {}): Resol
       cpu: { kind: "cpu", reserveMiB: 8192, cpus: "12-19" },
     },
     runtimes: {
-      "sd-main": { adapter: "sd", binary: "sd", devices: ["gpu0"], backend: "cuda0" },
-      "audio-cpu": { adapter: "llama-router", binary: "llama", devices: ["cpu"] },
+      "sd-main": {
+        adapter: "sd",
+        binary: "sd",
+        devices: ["gpu0"],
+        backend: "cuda0",
+      },
+      "audio-cpu": {
+        adapter: "llama-router",
+        binary: "llama",
+        devices: ["cpu"],
+      },
     },
     enable: {
-      "qwen3.8": { recipe: "llm/qwen3.8-27b", devices: ["gpu0"], slots: { count: 1, persist: "none" } },
+      "qwen3.8": {
+        recipe: "llm/qwen3.8-27b",
+        devices: ["gpu0"],
+        slots: { count: 1, persist: "none" },
+      },
       "qwen-image-21": { recipe: "sd/qwen-image-21", runtime: "sd-main" },
       lfm3: { recipe: "audio/lfm3-audio", runtime: "audio-cpu" },
     },
@@ -43,24 +63,48 @@ describe("online reload", () => {
       raw.devices.gpu0.home = "sd-main";
       raw.policy = { exclusivity: { mode: "per-device" } };
     });
-    for (const key of ["llama:qwen3.8", "runtime:sd-main", "runtime:audio-cpu"]) {
-      assert.equal(launchFingerprint(metadata, key), launchFingerprint(base, key), key);
+    for (const key of [
+      "llama:qwen3.8",
+      "runtime:sd-main",
+      "runtime:audio-cpu",
+    ]) {
+      assert.equal(
+        launchFingerprint(metadata, key),
+        launchFingerprint(base, key),
+        key,
+      );
     }
     assert.deepEqual(reloadBlockers(base, metadata), []);
 
-    const args = makeConfig((raw) => (raw.enable["qwen3.8"].args = ["--flash-attn", "on"]));
-    assert.notEqual(launchFingerprint(args, "llama:qwen3.8"), launchFingerprint(base, "llama:qwen3.8"));
-    assert.equal(launchFingerprint(args, "runtime:sd-main"), launchFingerprint(base, "runtime:sd-main"));
+    const args = makeConfig(
+      (raw) => (raw.enable["qwen3.8"].args = ["--flash-attn", "on"]),
+    );
+    assert.notEqual(
+      launchFingerprint(args, "llama:qwen3.8"),
+      launchFingerprint(base, "llama:qwen3.8"),
+    );
+    assert.equal(
+      launchFingerprint(args, "runtime:sd-main"),
+      launchFingerprint(base, "runtime:sd-main"),
+    );
 
     // Attaching a model to a router changes its preset; adding an sd recipe does not touch the sd server.
-    const attached = makeConfig((raw) => (raw.enable.lfm3.residency = "pinned"));
-    assert.notEqual(launchFingerprint(attached, "runtime:audio-cpu"), launchFingerprint(base, "runtime:audio-cpu"));
+    const attached = makeConfig(
+      (raw) => (raw.enable.lfm3.residency = "pinned"),
+    );
+    assert.notEqual(
+      launchFingerprint(attached, "runtime:audio-cpu"),
+      launchFingerprint(base, "runtime:audio-cpu"),
+    );
     const removed = makeConfig((raw) => {
       delete raw.enable["qwen-image-21"];
       delete raw.enable["qwen3.8"];
       delete raw.devices.gpu0.home;
     });
-    assert.equal(launchFingerprint(removed, "runtime:sd-main"), launchFingerprint(base, "runtime:sd-main"));
+    assert.equal(
+      launchFingerprint(removed, "runtime:sd-main"),
+      launchFingerprint(base, "runtime:sd-main"),
+    );
     assert.equal(launchFingerprint(removed, "llama:qwen3.8"), null);
 
     const moved = makeConfig((raw) => {
@@ -68,7 +112,32 @@ describe("online reload", () => {
       raw.devices.gpu0.uuid = "GPU-1";
       raw.devices.gpu1 = { kind: "gpu", uuid: "GPU-2", reserveMiB: 512 };
     });
-    assert.deepEqual(reloadBlockers(base, moved), ["listen", "devices.gpu0", "devices.gpu1"]);
+    assert.deepEqual(reloadBlockers(base, moved), [
+      "listen",
+      "devices.gpu0",
+      "devices.gpu1",
+    ]);
+  });
+
+  it("lists the host paths each engine reads", () => {
+    const cfg = makeConfig();
+    const qwen = cfg.enabled["qwen3.8"]!;
+    assert.ok(qwen.adapter === "llama");
+    assert.deepEqual(
+      launchFiles(cfg, "llama:qwen3.8"),
+      Object.values(qwen.files).map((f) => f.path),
+    );
+    assert.ok(launchFiles(cfg, "llama:qwen3.8").includes(qwen.model));
+    const sd = cfg.runtimes["sd-main"]!;
+    assert.ok(sd.adapter === "sd");
+    assert.deepEqual(launchFiles(cfg, "runtime:sd-main"), [sd.modelDir]);
+    const lfm3 = cfg.enabled.lfm3!;
+    assert.ok(lfm3.adapter === "llama-router-model");
+    assert.deepEqual(
+      launchFiles(cfg, "runtime:audio-cpu"),
+      Object.values(lfm3.files).map((f) => f.path),
+    );
+    assert.deepEqual(launchFiles(cfg, "llama:nope"), []);
   });
 
   it("keeps the running config on a bad or restart-only file and swaps every component on success", async () => {
@@ -87,31 +156,56 @@ describe("online reload", () => {
           return { restarted: ["llama:qwen3.8"] };
         },
       },
-      components: [{ applyConfig: (c) => applied.push(`gateway:${c.configPath}`) }],
+      components: [
+        { applyConfig: (c) => applied.push(`gateway:${c.configPath}`) },
+      ],
       unavailable,
       log: noopLog,
     });
 
     await assert.rejects(
       () => reloader.reload("test"),
-      (e: unknown) => e instanceof RejectedError && e.status === 400 && /unknown recipe/.test(e.message) && /stays active/.test(e.message),
+      (e: unknown) =>
+        e instanceof RejectedError &&
+        e.status === 400 &&
+        /unknown recipe/.test(e.message) &&
+        /stays active/.test(e.message),
     );
     next = () => makeConfig((raw) => (raw.listen = { port: 9999 }));
     await assert.rejects(
       () => reloader.reload("test"),
-      (e: unknown) => e instanceof RejectedError && e.status === 409 && (e.extra?.blockers as string[])[0] === "listen",
+      (e: unknown) =>
+        e instanceof RejectedError &&
+        e.status === 409 &&
+        (e.extra?.blockers as string[])[0] === "listen",
     );
     assert.equal(reloader.config, current);
     assert.deepEqual(applied, []);
     assert.equal(unavailable.get("stale"), "gone");
 
-    next = () => makeConfig((raw) => (raw.enable["qwen3.8"].args = ["--flash-attn", "on"]));
-    const [a, b] = await Promise.all([reloader.reload("one"), reloader.reload("two")]);
+    next = () =>
+      makeConfig(
+        (raw) => (raw.enable["qwen3.8"].args = ["--flash-attn", "on"]),
+      );
+    const [a, b] = await Promise.all([
+      reloader.reload("one"),
+      reloader.reload("two"),
+    ]);
     assert.equal(a, b, "concurrent reloads share one run");
     assert.deepEqual(a.restarted, ["llama:qwen3.8"]);
-    assert.deepEqual(applied, ["scheduler:reload-test.json", "gateway:reload-test.json"]);
+    assert.deepEqual(applied, [
+      "scheduler:reload-test.json",
+      "gateway:reload-test.json",
+    ]);
     assert.notEqual(reloader.config, current);
-    assert.equal(unavailable.has("stale"), false, "availability map is replaced in place");
-    assert.ok(unavailable.has("qwen3.8"), "missing model files are reported for the new config");
+    assert.equal(
+      unavailable.has("stale"),
+      false,
+      "availability map is replaced in place",
+    );
+    assert.ok(
+      unavailable.has("qwen3.8"),
+      "missing model files are reported for the new config",
+    );
   });
 });

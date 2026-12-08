@@ -1,7 +1,7 @@
 import { randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, readdirSync, rmSync, statSync } from "node:fs";
 import { join } from "node:path";
-import { llamaArgs, slotFingerprint } from "../config/loader.ts";
+import { launchFiles, llamaArgs, slotFingerprint } from "../config/loader.ts";
 import type { EnabledLlama } from "../config/types.ts";
 import { findNumber, spawnAndWait, StartError, type AdapterContext, type Instance, type SaveResult } from "./adapter.ts";
 import { stopIsolated } from "./isolation.ts";
@@ -49,6 +49,7 @@ export async function startLlama(ctx: AdapterContext, entry: EnabledLlama): Prom
     env: entry.env,
     deviceIds: entry.devices,
     isolation: entry.isolation,
+    files: launchFiles(ctx.cfg, engineKey),
     mounts: persist !== "none" ? [{ host: ctx.slotDir, container: ctx.slotDir }] : undefined,
     timeoutMs: entry.readyTimeoutMs,
     baseUrl,

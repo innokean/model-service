@@ -17,8 +17,8 @@ export interface ProcRecord {
   startedAt: number;
   /** systemd-scope unit name when launched under systemd-run --user --scope. */
   scopeUnit?: string;
-  /** Container coordinates when launched under podman/docker. */
-  container?: { runtime: "podman" | "docker"; name: string };
+  /** Container coordinates when launched under podman/docker; `id` is resolved lazily from `inspect`. */
+  container?: { runtime: "podman" | "docker"; name: string; id?: string };
 }
 
 export function procStartTime(pid: number): string | null {
