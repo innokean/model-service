@@ -158,7 +158,7 @@ One provider, several models, one `X-Client-Id`. Keep the primary model as the d
 }
 ```
 
-- Selecting `medical` makes it the model the GPU returns to when idle (class `chat`); selecting `medical:interactive` swaps the GPU for that request and returns to Qwen afterwards. Both models share the same `X-Client-Id`, so the swap never trips single-client exclusivity.
+- Selecting `medical` makes it the model the GPU returns to when idle (class `chat`); selecting `medical:interactive` swaps the GPU for that request and returns to Qwen afterwards. Both models share the same `X-Client-Id`, so the swap never trips exclusivity. To let a different client (another harness, `translate-studio`, an ad hoc CLI) use the CPU or a second GPU while the primary session holds `gpu0`, set `policy.exclusivity.mode` to `"per-device"` (see `docs/config-v2.md` §7).
 - Placement trade-off: a specialist placed on `gpu0` next to the primary model swaps it out (15–60 s each way); a small specialist attached to the `aux` router on a second GPU runs alongside it with no swap.
 
 ## Other commands

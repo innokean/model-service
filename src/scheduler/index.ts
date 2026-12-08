@@ -168,15 +168,17 @@ export class Scheduler {
     this.pump();
   }
 
-  private describeHeld(): string {
+  private describeHeld(devices: string[] = []): string {
     const active = [...this.devs.values()]
-      .filter((d) => d.slot.currentKey)
+      .filter((d) => d.slot.currentKey && (!devices.length || devices.includes(d.slot.id)))
       .map((d) => `${d.slot.id}: ${d.slot.currentKey}`);
     return active.join(", ");
   }
 
-  checkClient(client: string) {
-    this.exclusivity.checkAndTouch(client, () => this.describeHeld());
+  /** Fail fast on exclusivity before doing work for `client`; `key` scopes the check to that engine's devices. */
+  checkClient(client: string, key?: string) {
+    const devices = key ? this.resolveKey(key).devices : undefined;
+    this.exclusivity.checkAndTouch(client, devices, (held) => this.describeHeld(held));
   }
 
   releaseClient(client?: string, force = false) {
@@ -192,7 +194,7 @@ export class Scheduler {
   /** Hint that `key` is about to be needed (e.g. sd-main while PE runs on another device). */
   prewarm(key: string, cls: Cls = "interactive", client?: string): boolean {
     if (!this.cfg.policy.scheduler.overlapRemotePrewarm) return false;
-    if (client) this.checkClient(client);
+    if (client) this.checkClient(client, key);
     const { devices } = this.resolveKey(key);
     const now = this.now();
     for (const id of devices) {
@@ -213,7 +215,7 @@ export class Scheduler {
     if (!lanes.includes(lane)) throw new RejectedError(400, `${spec.key} has no lane "${lane}"`);
     for (const id of devices) this.admissible(this.devs.get(id)!);
 
-    const endExclusivity = spec.client ? this.exclusivity.beginLease(spec.client, () => this.describeHeld()) : () => {};
+    const endExclusivity = spec.client ? this.exclusivity.beginLease(spec.client, devices, (held) => this.describeHeld(held)) : () => {};
 
     let resolve!: (l: Lease) => void;
     let reject!: (e: Error) => void;

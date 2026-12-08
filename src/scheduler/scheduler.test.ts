@@ -88,7 +88,7 @@ class FakeEngines implements EngineManager {
   warmPageCache(): void {}
 }
 
-function makeConfig() {
+function makeConfig(exclusivityMode: "single-client" | "per-device" = "single-client") {
   return parseHostConfig(
     {
       schemaVersion: 2,
@@ -102,7 +102,7 @@ function makeConfig() {
         cpu: { kind: "cpu", reserveMiB: 8192, cpus: "12-19", home: "audio-cpu", freedMs: 500, freeMs: 0 },
       },
       policy: {
-        exclusivity: { mode: "single-client", onConflict: "reject", idleReleaseMs: 60_000, exemptClients: ["modelctl"] },
+        exclusivity: { mode: exclusivityMode, onConflict: "reject", idleReleaseMs: 60_000, exemptClients: ["modelctl"] },
         scheduler: { holdMs: 50, holdRemoteMs: 500, overlapRemotePrewarm: true, maxStreak: { interactive: 4, batch: 8 }, chatLingerMs: 50, idleReturnMs: 50, pollBackoffMs: [5, 10] },
         timeouts: { chatDeadlineMs: 10_000, chatStallMs: 5000, drainTimeoutMs: 5000 },
       },
@@ -210,6 +210,43 @@ describe("Scheduler runtime (multi-device, exclusivity, CLI, prewarm, watchdogs)
     const lA = await depA.granted;
     lA.release({ failed: true });
     await assert.rejects(() => depB.granted, (e: unknown) => e instanceof RejectedError && e.status === 424);
+
+    await sched.shutdown();
+  });
+
+  it("lets a second client use an idle device under per-device exclusivity while the first owns gpu0", async () => {
+    const cfg = makeConfig("per-device");
+    const engines = new FakeEngines(cfg);
+    const sched = new Scheduler(cfg, engines, noopLog);
+    sched.start();
+
+    const chatL = await sched.enqueue({ key: "llama:qwen3.8", cls: "chat", lane: "0", client: "studio" }).granted;
+
+    // hermes runs audio on cpu while studio still holds gpu0
+    const hermesL = await sched.enqueue({ key: "runtime:audio-cpu", cls: "chat", lane: "lfm3", client: "hermes" }).granted;
+    assert.equal(hermesL.instance!.key, "runtime:audio-cpu");
+    const st = sched.status().exclusivity;
+    assert.equal(st.devices!.gpu0!.activeClient, "studio");
+    assert.equal(st.devices!.cpu!.activeClient, "hermes");
+
+    // hermes on gpu0 (held by studio) and studio on gpu0+cpu (cpu held by hermes) are both busy
+    assert.throws(
+      () => sched.enqueue({ key: "llama:qwen3.8", cls: "chat", lane: "1", client: "hermes" }),
+      (e: unknown) => e instanceof RejectedError && e.code === "resource_busy" && /gpu0: llama:qwen3\.8/.test(e.message),
+    );
+    assert.throws(() => sched.prewarm("runtime:sd-main", "interactive", "hermes"), /Device gpu0 is active for client "studio"/);
+    assert.throws(
+      () => sched.enqueue({ key: "llama:big-moe", cls: "interactive", client: "studio" }),
+      (e: unknown) => e instanceof RejectedError && e.extra?.active_client === "hermes" && /cpu: runtime:audio-cpu/.test(e.message),
+    );
+    hermesL.release();
+    chatL.release({ chat: { toolCalls: false } });
+
+    // Releasing hermes frees cpu only; studio can now take gpu0+cpu
+    assert.deepEqual(sched.releaseClient("hermes"), { released: true, previous: "hermes", devices: ["cpu"] });
+    const moeL = await sched.enqueue({ key: "llama:big-moe", cls: "interactive", client: "studio" }).granted;
+    assert.deepEqual(moeL.devices, ["gpu0", "cpu"]);
+    moeL.release();
 
     await sched.shutdown();
   });

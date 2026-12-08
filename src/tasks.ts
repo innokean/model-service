@@ -243,8 +243,8 @@ export class Tasks {
   }
 
   async submit(client: string, raw: unknown): Promise<{ status: number; task: Record<string, unknown> }> {
-    this.scheduler.checkClient(client);
     const body = structuredClone(this.validate(raw));
+    this.scheduler.checkClient(client, body.kind === "sd" ? `runtime:${(this.cfg.enabled[body.recipe] as EnabledSdRecipe).runtime}` : `cli:${body.recipe}`);
     const bodyHash = sha256(Buffer.from(JSON.stringify(raw)));
     const existing = this.store.taskByKey(client, body.idempotencyKey);
     if (existing) {

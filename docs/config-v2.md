@@ -454,11 +454,14 @@ Configured globally under `isolation` in `host.json` and overridable per `runtim
 
 ---
 
-## 7. Single-Client Exclusivity Policy
+## 7. Client Exclusivity Policy
 
 Configured under `policy.exclusivity`:
 
-- `mode: "single-client" | "shared"`
+- `mode: "single-client" | "per-device" | "shared"`
+  - `single-client` (default): one client owns the whole host; any other client gets `503 resource_busy` until the owner releases or idles out.
+  - `per-device`: each device has its own owner, so a second client may use devices the first one is not holding (e.g. STT/embeddings on `cpu` or `gpu1` while a harness session owns `gpu0`). A request claims every device of its engine atomically and conflicts when any of them is owned by another client; the `503` lists the conflicting `devices`. `GET /api/status` adds `exclusivity.devices` (owner per device) and keeps `activeClient` as the most recently active owner.
+  - `shared`: no ownership; every client is admitted.
 - `onConflict: "reject"` (returns HTTP `503` in standard OpenAI error shape naming the active client, held devices, and idle age)
 - `idleReleaseMs`: automatic release after inactivity (default `120000` ms)
 - `exemptClients`: admin/monitoring clients that never claim or conflict with exclusivity

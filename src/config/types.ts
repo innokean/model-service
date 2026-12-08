@@ -95,7 +95,8 @@ export interface ThinkingSpec {
 export type DevicePolicy = "all" | "first-configured";
 
 export interface ExclusivityPolicy {
-  mode: "single-client" | "shared";
+  /** single-client: one owner for the whole host; per-device: one owner per device; shared: no ownership. */
+  mode: "single-client" | "per-device" | "shared";
   onConflict: "reject";
   idleReleaseMs: number;
   exemptClients: string[];

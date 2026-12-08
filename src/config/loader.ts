@@ -13,6 +13,7 @@ import type {
   EnabledLlama,
   EnabledLlamaRouterModel,
   EnabledSdRecipe,
+  ExclusivityPolicy,
   EndpointsSpec,
   HttpProtocol,
   IsolationMode,
@@ -373,8 +374,10 @@ function parsePolicy(raw: unknown): PolicySpec {
   checkKeys(po, new Set(["exclusivity", "scheduler", "timeouts", "limits"]), "policy");
   const ex = obj(po.exclusivity ?? {}, "policy.exclusivity");
   checkKeys(ex, new Set(["mode", "onConflict", "idleReleaseMs", "exemptClients"]), "policy.exclusivity");
-  const mode = (ex.mode ?? "single-client") as "single-client" | "shared";
-  if (mode !== "single-client" && mode !== "shared") throw new ConfigError(`policy.exclusivity.mode: expected "single-client" or "shared"`);
+  const mode = (ex.mode ?? "single-client") as ExclusivityPolicy["mode"];
+  if (mode !== "single-client" && mode !== "per-device" && mode !== "shared") {
+    throw new ConfigError(`policy.exclusivity.mode: expected "single-client", "per-device", or "shared"`);
+  }
   const onConflict = (ex.onConflict ?? "reject") as "reject";
   if (onConflict !== "reject") throw new ConfigError(`policy.exclusivity.onConflict: expected "reject"`);
 

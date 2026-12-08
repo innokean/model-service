@@ -45,7 +45,7 @@ export function apiIndex(cfg: ResolvedConfig, unavailable: Map<string, string>) 
       idleReleaseMs: cfg.policy.exclusivity.idleReleaseMs,
       clientHeader: "X-Client-Id",
       notes:
-        "In single-client mode, requests without X-Client-Id are identified by User-Agent. Pass the same X-Client-Id across related tools/subprocesses to share a session; only call POST /api/client/release when the entire client session is finished with model-service (not while your own LLM turns still use it).",
+        "Requests without X-Client-Id are identified by User-Agent. Mode single-client locks the whole host to one client; per-device locks only the devices a client's engines use. Pass the same X-Client-Id across related tools/subprocesses to share a session; only call POST /api/client/release when the entire client session is finished with model-service (not while your own LLM turns still use it).",
     },
     capabilities: {
       openai: {
@@ -110,7 +110,7 @@ export function apiIndex(cfg: ResolvedConfig, unavailable: Map<string, string>) 
       { method: "PUT", path: "/api/blobs/{sha256}", summary: "Upload raw binary blob (application/octet-stream) addressed by sha256" },
       { method: "GET", path: "/api/blobs/{sha256}", summary: "Download stored output or input blob (HEAD also supported)" },
       { method: "POST", path: "/api/prewarm", summary: "Ask the scheduler to prewarm a runtime or entry ({\"target\": \"...\"})" },
-      { method: "POST", path: "/api/client/release", summary: "Release single-client exclusivity lock for the caller" },
+      { method: "POST", path: "/api/client/release", summary: "Release the caller's exclusivity lock" },
       ...Object.keys(cfg.endpoints.upstream).map((name) => ({
         method: "*",
         path: `/upstream/${name}/*`,
@@ -412,7 +412,7 @@ export function openApiSpec(cfg: ResolvedConfig, _unavailable: Map<string, strin
         },
       },
       "/api/client/release": {
-        post: { summary: "Release single-client exclusivity lock", responses: { "200": { description: "Release result" } } },
+        post: { summary: "Release the exclusivity lock", responses: { "200": { description: "Release result" } } },
       },
     },
   };
