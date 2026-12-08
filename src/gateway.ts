@@ -171,7 +171,7 @@ export function openAiError(status: number, message: string, extra: Json = {}): 
 }
 
 export class Gateway {
-  private readonly cfg: ResolvedConfig;
+  private cfg: ResolvedConfig;
   private readonly scheduler: Scheduler;
   private readonly log: Log;
   private readonly unavailable: Map<string, string>;
@@ -184,9 +184,22 @@ export class Gateway {
     this.log = log;
     this.unavailable = unavailable;
     this.keepAliveMs = keepAliveMs;
-    for (const e of Object.values(cfg.enabled)) {
-      if (e.adapter === "llama") this.books.set(e.id, new SlotBook());
+    this.syncBooks();
+  }
+
+  private syncBooks() {
+    for (const e of Object.values(this.cfg.enabled)) {
+      if (e.adapter === "llama" && !this.books.has(e.id)) this.books.set(e.id, new SlotBook());
     }
+    for (const id of this.books.keys()) {
+      if (this.cfg.enabled[id]?.adapter !== "llama") this.books.delete(id);
+    }
+  }
+
+  /** Online reload: slot books survive for entries that still exist, so sessions keep their slots. */
+  applyConfig(next: ResolvedConfig) {
+    this.cfg = next;
+    this.syncBooks();
   }
 
   models(): Json {

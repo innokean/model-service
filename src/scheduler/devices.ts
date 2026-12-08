@@ -31,7 +31,8 @@ export interface Transition {
 
 export class DeviceSlot {
   readonly id: string;
-  readonly spec: DeviceSpec;
+  /** Replaced on online reload (home, fallback, thresholds); kind and uuid never change. */
+  spec: DeviceSpec;
   state: DeviceState = "empty";
   drained = false;
   foreign: number[] | null = null;
@@ -63,7 +64,7 @@ export class DeviceSlot {
 
 export class DevicePool {
   readonly slots = new Map<string, DeviceSlot>();
-  private readonly cfg: ResolvedConfig;
+  private cfg: ResolvedConfig;
   private readonly engines: EngineManager;
   private readonly log: Log;
   private readonly stoppingInsts = new WeakSet<Instance>();
@@ -80,6 +81,12 @@ export class DevicePool {
 
   get(id: string): DeviceSlot | undefined {
     return this.slots.get(id);
+  }
+
+  /** Online reload: same device set (see reloadBlockers), possibly new home/fallback/thresholds. */
+  applyConfig(next: ResolvedConfig) {
+    this.cfg = next;
+    for (const slot of this.slots.values()) slot.spec = next.devices[slot.id] ?? slot.spec;
   }
 
   /**

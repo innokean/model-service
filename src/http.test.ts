@@ -303,6 +303,7 @@ describe("HTTP end-to-end (chat, exclusivity, audio, blobs, sd+cli tasks, upstre
         log: noopLog,
         shutdown: () => {},
         status: () => ({ pid: process.pid, ...scheduler.status(), activeTasks: tasks.activeCount() }),
+        reload: async (trigger) => ({ ok: true, trigger, restarted: [] }),
       });
 
       await new Promise<void>((res) => server.listen(0, "127.0.0.1", () => res()));
@@ -626,6 +627,11 @@ describe("HTTP end-to-end (chat, exclusivity, audio, blobs, sd+cli tasks, upstre
 
         const rel = await fetch(`${base}/api/client/release`, { method: "POST", headers: { "X-Client-Id": "studio" } });
         assert.equal(((await rel.json()) as { released: boolean }).released, true);
+
+        // Owner-local reload route hands the trigger to the reloader
+        const reloaded = await fetch(`${base}/admin/reload`, { method: "POST", headers: { "X-Client-Id": "modelctl" } });
+        assert.equal(reloaded.status, 200);
+        assert.deepEqual(await reloaded.json(), { ok: true, trigger: "http:modelctl", restarted: [] });
 
         const hermesOk = await fetch(`${base}/v1/chat/completions`, {
           method: "POST",

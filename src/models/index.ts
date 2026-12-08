@@ -265,20 +265,26 @@ export function hfCommand(f: ResolvedFile, modelsDirPath: string, hfBin = resolv
     : undefined;
 }
 
-export async function serviceStopped(socketPath = SINGLETON_SOCKET): Promise<void> {
-  await new Promise<void>((resolve, reject) => {
+/** Whether a model-service daemon holds the singleton socket. Throws when that cannot be established. */
+export function serviceRunning(socketPath = SINGLETON_SOCKET): Promise<boolean> {
+  return new Promise<boolean>((resolve, reject) => {
     const socket = createConnection({ path: socketPath });
     socket.setTimeout(1000);
     socket.once("connect", () => {
       socket.destroy();
-      reject(new Error("model-service is running; stop it explicitly before installing/publishing model links"));
+      resolve(true);
     });
     socket.once("timeout", () => {
       socket.destroy();
-      reject(new Error("cannot establish whether model-service is stopped"));
+      reject(new Error("cannot establish whether model-service is running"));
     });
-    socket.once("error", (e: NodeJS.ErrnoException) => (e.code === "ECONNREFUSED" || e.code === "ENOENT" ? resolve() : reject(e)));
+    socket.once("error", (e: NodeJS.ErrnoException) => (e.code === "ECONNREFUSED" || e.code === "ENOENT" ? resolve(false) : reject(e)));
   });
+}
+
+/** Unit and systemd updates still need the daemon stopped (installing model files does not). */
+export async function serviceStopped(socketPath = SINGLETON_SOCKET): Promise<void> {
+  if (await serviceRunning(socketPath)) throw new Error("model-service is running; stop it explicitly before changing the service unit");
 }
 
 function runHf(args: string[], hfBin: string): Promise<void> {
@@ -358,16 +364,18 @@ async function preflightStorage(plan: Requirement[], modelsDirPath: string, log:
   }
 }
 
-/** No replacement mode: existing canonical files and conflicting links are never overwritten. */
+/**
+ * No replacement mode: existing canonical files and conflicting links are never overwritten, so the
+ * installer is safe to run beside a running service; it only ever adds files and links, which the
+ * service picks up on its next reload (POST /admin/reload).
+ */
 export async function installModels(
   plan: Requirement[],
   modelsDirPath: string,
   sdRootPath: string,
-  opts: { log?: (s: string) => void; socketPath?: string } = {},
+  opts: { log?: (s: string) => void } = {},
 ): Promise<void> {
   const log = opts.log ?? console.log;
-  const socketPath = opts.socketPath ?? SINGLETON_SOCKET;
-  await serviceStopped(socketPath);
   mkdirSync(modelsDirPath, { recursive: true });
   const lock = join(modelsDirPath, ".model-service-install.lock");
   try {
@@ -439,7 +447,6 @@ export async function installModels(
         }
       }
     }
-    await serviceStopped(socketPath);
     for (const f of plan) {
       for (const link of f.links) {
         if (sameFile(f.path, link)) continue;

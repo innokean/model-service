@@ -3,13 +3,22 @@ import { describe, it } from "node:test";
 import { parseHostConfig } from "../config/loader.ts";
 import { repoRoot } from "../config/paths.ts";
 import type { DeviceSpec, ResolvedConfig } from "../config/types.ts";
-import type { CliRunResult, EngineManager, Instance, MemoryState, SaveResult } from "../engines/adapter.ts";
+import type {
+  CliRunResult,
+  EngineManager,
+  Instance,
+  MemoryState,
+  SaveResult,
+} from "../engines/adapter.ts";
 import { noopLog } from "../log.ts";
 import { RejectedError, Scheduler } from "./index.ts";
 
 class FakeEngines implements EngineManager {
   readonly events: string[] = [];
-  readonly running = new Map<string, { inst: Instance; crash: (reason: string) => void }>();
+  readonly running = new Map<
+    string,
+    { inst: Instance; crash: (reason: string) => void }
+  >();
   foreignOn = new Map<string, number[]>();
   failStarts = new Set<string>();
   savedTokens = 512;
@@ -45,7 +54,13 @@ class FakeEngines implements EngineManager {
       devices,
       baseUrl: `http://127.0.0.1:1`,
       headers: {},
-      proc: { name: key, pid: 1000 + this.events.length, startTime: "1", cmd: [key], startedAt: Date.now() },
+      proc: {
+        name: key,
+        pid: 1000 + this.events.length,
+        startTime: "1",
+        cmd: [key],
+        startedAt: Date.now(),
+      },
       exited,
       dirtySlots: new Set(),
     };
@@ -82,54 +97,113 @@ class FakeEngines implements EngineManager {
 
   async memory(device: DeviceSpec, own: Instance | null): Promise<MemoryState> {
     const foreign = this.foreignOn.get(device.id) ?? [];
-    return { usedMiB: foreign.length ? device.reserveMiB + 1000 : 0, foreignPids: own ? [] : foreign, ownPids: [] };
+    return {
+      usedMiB: foreign.length ? device.reserveMiB + 1000 : 0,
+      foreignPids: own ? [] : foreign,
+      ownPids: [],
+    };
   }
 
   warmPageCache(): void {}
 }
 
-function makeConfig(exclusivityMode: "single-client" | "per-device" = "single-client") {
-  return parseHostConfig(
-    {
-      schemaVersion: 2,
-      dataRoot: "data/sched-test",
-      modelsDir: "models",
-      recipeDirs: ["recipes"],
-      binaries: { llama: "/usr/bin/llama-server", sd: "/usr/bin/sd-server", realesrgan: "/usr/bin/realesrgan" },
-      isolation: { mode: "direct" },
-      devices: {
-        gpu0: { kind: "gpu", uuid: "GPU-0", reserveMiB: 512, home: "qwen3.8", freedMs: 500, freeMs: 0 },
-        cpu: { kind: "cpu", reserveMiB: 8192, cpus: "12-19", home: "audio-cpu", freedMs: 500, freeMs: 0 },
+function makeConfig(
+  exclusivityMode: "single-client" | "per-device" = "single-client",
+  patch: (raw: Record<string, any>) => void = () => {},
+) {
+  const raw: Record<string, any> = {
+    schemaVersion: 2,
+    dataRoot: "data/sched-test",
+    modelsDir: "models",
+    recipeDirs: ["recipes"],
+    binaries: {
+      llama: "/usr/bin/llama-server",
+      sd: "/usr/bin/sd-server",
+      realesrgan: "/usr/bin/realesrgan",
+    },
+    isolation: { mode: "direct" },
+    devices: {
+      gpu0: {
+        kind: "gpu",
+        uuid: "GPU-0",
+        reserveMiB: 512,
+        home: "qwen3.8",
+        freedMs: 500,
+        freeMs: 0,
       },
-      policy: {
-        exclusivity: { mode: exclusivityMode, onConflict: "reject", idleReleaseMs: 60_000, exemptClients: ["modelctl"] },
-        scheduler: { holdMs: 50, holdRemoteMs: 500, overlapRemotePrewarm: true, maxStreak: { interactive: 4, batch: 8 }, chatLingerMs: 50, idleReturnMs: 50, pollBackoffMs: [5, 10] },
-        timeouts: { chatDeadlineMs: 10_000, chatStallMs: 5000, drainTimeoutMs: 5000 },
-      },
-      runtimes: {
-        "sd-main": { adapter: "sd", binary: "sd", devices: ["gpu0"], backend: "cuda0" },
-        "audio-cpu": { adapter: "llama-router", binary: "llama", devices: ["cpu"] },
-      },
-      enable: {
-        "qwen3.8": {
-          recipe: "llm/qwen3.8-27b",
-          devices: ["gpu0"],
-          slots: { count: 2, window: "shared", sideReserve: 16384, routing: "tools-on-0", persist: { slot: 0, skipIfClean: true } },
-        },
-        "big-moe": {
-          recipe: "llm/qwen3.8-27b",
-          devices: ["gpu0", "cpu"],
-          devicePolicy: "all",
-          slots: { count: 1, persist: "none" },
-        },
-        "qwen-image-21": { recipe: "sd/qwen-image-21", runtime: "sd-main" },
-        lfm3: { recipe: "audio/lfm3-audio", runtime: "audio-cpu", residency: "pinned" },
-        upscale: { recipe: "cli/realesrgan-x4.example", devices: ["gpu0"] },
+      cpu: {
+        kind: "cpu",
+        reserveMiB: 8192,
+        cpus: "12-19",
+        home: "audio-cpu",
+        freedMs: 500,
+        freeMs: 0,
       },
     },
-    "sched-test.json",
-    { rootDir: repoRoot },
-  );
+    policy: {
+      exclusivity: {
+        mode: exclusivityMode,
+        onConflict: "reject",
+        idleReleaseMs: 60_000,
+        exemptClients: ["modelctl"],
+      },
+      scheduler: {
+        holdMs: 50,
+        holdRemoteMs: 500,
+        overlapRemotePrewarm: true,
+        maxStreak: { interactive: 4, batch: 8 },
+        chatLingerMs: 50,
+        idleReturnMs: 50,
+        pollBackoffMs: [5, 10],
+      },
+      timeouts: {
+        chatDeadlineMs: 10_000,
+        chatStallMs: 5000,
+        drainTimeoutMs: 5000,
+      },
+    },
+    runtimes: {
+      "sd-main": {
+        adapter: "sd",
+        binary: "sd",
+        devices: ["gpu0"],
+        backend: "cuda0",
+      },
+      "audio-cpu": {
+        adapter: "llama-router",
+        binary: "llama",
+        devices: ["cpu"],
+      },
+    },
+    enable: {
+      "qwen3.8": {
+        recipe: "llm/qwen3.8-27b",
+        devices: ["gpu0"],
+        slots: {
+          count: 2,
+          window: "shared",
+          sideReserve: 16384,
+          routing: "tools-on-0",
+          persist: { slot: 0, skipIfClean: true },
+        },
+      },
+      "big-moe": {
+        recipe: "llm/qwen3.8-27b",
+        devices: ["gpu0", "cpu"],
+        devicePolicy: "all",
+        slots: { count: 1, persist: "none" },
+      },
+      "qwen-image-21": { recipe: "sd/qwen-image-21", runtime: "sd-main" },
+      lfm3: {
+        recipe: "audio/lfm3-audio",
+        runtime: "audio-cpu",
+        residency: "pinned",
+      },
+      upscale: { recipe: "cli/realesrgan-x4.example", devices: ["gpu0"] },
+    },
+  };
+  patch(raw);
+  return parseHostConfig(raw, "sched-test.json", { rootDir: repoRoot });
 }
 
 describe("Scheduler runtime (multi-device, exclusivity, CLI, prewarm, watchdogs)", () => {
@@ -140,20 +214,38 @@ describe("Scheduler runtime (multi-device, exclusivity, CLI, prewarm, watchdogs)
     sched.start();
 
     // 1. Chat lease on qwen3.8 marks slot 0 dirty
-    const chatH = sched.enqueue({ key: "llama:qwen3.8", cls: "chat", lane: "0", client: "studio" });
+    const chatH = sched.enqueue({
+      key: "llama:qwen3.8",
+      cls: "chat",
+      lane: "0",
+      client: "studio",
+    });
     const chatL = await chatH.granted;
     assert.equal(chatL.instance!.key, "llama:qwen3.8");
     chatL.instance!.dirtySlots!.add(0);
 
     // 2. While studio holds chat lease, hermes is rejected with 503 resource_busy
     assert.throws(
-      () => sched.enqueue({ key: "llama:qwen3.8", cls: "chat", lane: "0", client: "hermes" }),
-      (e: unknown) => e instanceof RejectedError && e.status === 503 && e.code === "resource_busy",
+      () =>
+        sched.enqueue({
+          key: "llama:qwen3.8",
+          cls: "chat",
+          lane: "0",
+          client: "hermes",
+        }),
+      (e: unknown) =>
+        e instanceof RejectedError &&
+        e.status === 503 &&
+        e.code === "resource_busy",
     );
     chatL.release({ chat: { toolCalls: false } });
 
     // 3. Multi-device big-moe stops BOTH qwen3.8 (saving dirty slot 0!) AND audio-cpu before starting
-    const moeH = sched.enqueue({ key: "llama:big-moe", cls: "interactive", client: "studio" });
+    const moeH = sched.enqueue({
+      key: "llama:big-moe",
+      cls: "interactive",
+      client: "studio",
+    });
     const moeL = await moeH.granted;
     assert.equal(moeL.instance!.key, "llama:big-moe");
     assert.deepEqual(moeL.devices, ["gpu0", "cpu"]);
@@ -164,7 +256,11 @@ describe("Scheduler runtime (multi-device, exclusivity, CLI, prewarm, watchdogs)
     moeL.release();
 
     // 4. One-shot CLI task stops big-moe, grants null-instance exclusive lease, and clears device on release
-    const cliH = sched.enqueue({ key: "cli:upscale", cls: "interactive", client: "studio" });
+    const cliH = sched.enqueue({
+      key: "cli:upscale",
+      cls: "interactive",
+      client: "studio",
+    });
     const cliL = await cliH.granted;
     assert.equal(cliL.instance, null);
     assert.deepEqual(cliL.devices, ["gpu0"]);
@@ -173,7 +269,12 @@ describe("Scheduler runtime (multi-device, exclusivity, CLI, prewarm, watchdogs)
 
     // Release studio so hermes can run
     assert.equal(sched.releaseClient("studio").released, true);
-    const hermesH = sched.enqueue({ key: "runtime:audio-cpu", cls: "chat", lane: "lfm3", client: "hermes" });
+    const hermesH = sched.enqueue({
+      key: "runtime:audio-cpu",
+      cls: "chat",
+      lane: "lfm3",
+      client: "hermes",
+    });
     const hermesL = await hermesH.granted;
     assert.equal(hermesL.instance!.key, "runtime:audio-cpu");
     hermesL.release();
@@ -188,28 +289,57 @@ describe("Scheduler runtime (multi-device, exclusivity, CLI, prewarm, watchdogs)
     sched.start();
 
     // Wait for home boot by acquiring a quick chat lease
-    const l0 = await sched.enqueue({ key: "llama:qwen3.8", cls: "chat", client: "studio" }).granted;
+    const l0 = await sched.enqueue({
+      key: "llama:qwen3.8",
+      cls: "chat",
+      client: "studio",
+    }).granted;
     l0.release();
 
     // Prewarm sd-main on gpu0 -> immediately swaps gpu0 without waiting for a render task
-    assert.equal(sched.prewarm("runtime:sd-main", "interactive", "studio"), true);
-    const sdLease = await sched.enqueue({ key: "runtime:sd-main", cls: "interactive", client: "studio" }).granted;
+    assert.equal(
+      sched.prewarm("runtime:sd-main", "interactive", "studio"),
+      true,
+    );
+    const sdLease = await sched.enqueue({
+      key: "runtime:sd-main",
+      cls: "interactive",
+      client: "studio",
+    }).granted;
     assert.equal(sdLease.instance!.key, "runtime:sd-main");
     sdLease.release();
 
     // Watchdog on llama-router unloads only the hung model rather than killing the router
-    const audioLease = await sched.enqueue({ key: "runtime:audio-cpu", cls: "chat", lane: "lfm3", client: "studio" }).granted;
+    const audioLease = await sched.enqueue({
+      key: "runtime:audio-cpu",
+      cls: "chat",
+      lane: "lfm3",
+      client: "studio",
+    }).granted;
     audioLease.release({ failed: true, hung: "stalled", model: "lfm3" });
     await new Promise((r) => setTimeout(r, 20));
     assert.ok(engines.events.includes("unload:runtime:audio-cpu:lfm3"));
     assert.equal(engines.running.has("runtime:audio-cpu"), true);
 
     // Internal deps: failed dependency cancels dependent with 424
-    const depA = sched.enqueue({ key: "runtime:audio-cpu", cls: "interactive", lane: "lfm3", client: "studio" });
-    const depB = sched.enqueue({ key: "runtime:sd-main", cls: "interactive", deps: [depA.id], client: "studio" });
+    const depA = sched.enqueue({
+      key: "runtime:audio-cpu",
+      cls: "interactive",
+      lane: "lfm3",
+      client: "studio",
+    });
+    const depB = sched.enqueue({
+      key: "runtime:sd-main",
+      cls: "interactive",
+      deps: [depA.id],
+      client: "studio",
+    });
     const lA = await depA.granted;
     lA.release({ failed: true });
-    await assert.rejects(() => depB.granted, (e: unknown) => e instanceof RejectedError && e.status === 424);
+    await assert.rejects(
+      () => depB.granted,
+      (e: unknown) => e instanceof RejectedError && e.status === 424,
+    );
 
     await sched.shutdown();
   });
@@ -220,10 +350,20 @@ describe("Scheduler runtime (multi-device, exclusivity, CLI, prewarm, watchdogs)
     const sched = new Scheduler(cfg, engines, noopLog);
     sched.start();
 
-    const chatL = await sched.enqueue({ key: "llama:qwen3.8", cls: "chat", lane: "0", client: "studio" }).granted;
+    const chatL = await sched.enqueue({
+      key: "llama:qwen3.8",
+      cls: "chat",
+      lane: "0",
+      client: "studio",
+    }).granted;
 
     // hermes runs audio on cpu while studio still holds gpu0
-    const hermesL = await sched.enqueue({ key: "runtime:audio-cpu", cls: "chat", lane: "lfm3", client: "hermes" }).granted;
+    const hermesL = await sched.enqueue({
+      key: "runtime:audio-cpu",
+      cls: "chat",
+      lane: "lfm3",
+      client: "hermes",
+    }).granted;
     assert.equal(hermesL.instance!.key, "runtime:audio-cpu");
     const st = sched.status().exclusivity;
     assert.equal(st.devices!.gpu0!.activeClient, "studio");
@@ -231,22 +371,162 @@ describe("Scheduler runtime (multi-device, exclusivity, CLI, prewarm, watchdogs)
 
     // hermes on gpu0 (held by studio) and studio on gpu0+cpu (cpu held by hermes) are both busy
     assert.throws(
-      () => sched.enqueue({ key: "llama:qwen3.8", cls: "chat", lane: "1", client: "hermes" }),
-      (e: unknown) => e instanceof RejectedError && e.code === "resource_busy" && /gpu0: llama:qwen3\.8/.test(e.message),
+      () =>
+        sched.enqueue({
+          key: "llama:qwen3.8",
+          cls: "chat",
+          lane: "1",
+          client: "hermes",
+        }),
+      (e: unknown) =>
+        e instanceof RejectedError &&
+        e.code === "resource_busy" &&
+        /gpu0: llama:qwen3\.8/.test(e.message),
     );
-    assert.throws(() => sched.prewarm("runtime:sd-main", "interactive", "hermes"), /Device gpu0 is active for client "studio"/);
     assert.throws(
-      () => sched.enqueue({ key: "llama:big-moe", cls: "interactive", client: "studio" }),
-      (e: unknown) => e instanceof RejectedError && e.extra?.active_client === "hermes" && /cpu: runtime:audio-cpu/.test(e.message),
+      () => sched.prewarm("runtime:sd-main", "interactive", "hermes"),
+      /Device gpu0 is active for client "studio"/,
+    );
+    assert.throws(
+      () =>
+        sched.enqueue({
+          key: "llama:big-moe",
+          cls: "interactive",
+          client: "studio",
+        }),
+      (e: unknown) =>
+        e instanceof RejectedError &&
+        e.extra?.active_client === "hermes" &&
+        /cpu: runtime:audio-cpu/.test(e.message),
     );
     hermesL.release();
     chatL.release({ chat: { toolCalls: false } });
 
     // Releasing hermes frees cpu only; studio can now take gpu0+cpu
-    assert.deepEqual(sched.releaseClient("hermes"), { released: true, previous: "hermes", devices: ["cpu"] });
-    const moeL = await sched.enqueue({ key: "llama:big-moe", cls: "interactive", client: "studio" }).granted;
+    assert.deepEqual(sched.releaseClient("hermes"), {
+      released: true,
+      previous: "hermes",
+      devices: ["cpu"],
+    });
+    const moeL = await sched.enqueue({
+      key: "llama:big-moe",
+      cls: "interactive",
+      client: "studio",
+    }).granted;
     assert.deepEqual(moeL.devices, ["gpu0", "cpu"]);
     moeL.release();
+
+    await sched.shutdown();
+  });
+
+  it("applies a reloaded config online, restarting only engines whose launch changed", async () => {
+    const cfg = makeConfig();
+    const engines = new FakeEngines(cfg);
+    const sched = new Scheduler(cfg, engines, noopLog);
+    sched.start();
+    const l0 = await sched.enqueue({
+      key: "llama:qwen3.8",
+      cls: "chat",
+      lane: "0",
+      client: "studio",
+    }).granted;
+    l0.release({ chat: { toolCalls: false } });
+    const audioL = await sched.enqueue({
+      key: "runtime:audio-cpu",
+      cls: "chat",
+      lane: "lfm3",
+      client: "studio",
+    }).granted;
+    audioL.release();
+    engines.events.length = 0;
+
+    // 1. Metadata-only change (new alias, description): nothing restarts, queued work survives
+    const same = makeConfig("single-client", (raw) => {
+      raw.enable["qwen3.8"].description = "primary";
+      raw.endpoints = { openai: { chat: { primary: "qwen3.8" } } };
+    });
+    assert.deepEqual(await sched.applyConfig(same), { restarted: [] });
+    assert.equal(engines.events.filter((e) => e.startsWith("stop:")).length, 0);
+    assert.equal(engines.running.has("llama:qwen3.8"), true);
+
+    // 2. Launch change on qwen3.8 (slot count) restarts it after the in-flight lease ends; audio-cpu stays
+    const busy = await sched.enqueue({
+      key: "llama:qwen3.8",
+      cls: "chat",
+      lane: "0",
+      client: "studio",
+    }).granted;
+    busy.instance!.dirtySlots!.add(0);
+    const changed = makeConfig("single-client", (raw) => {
+      raw.enable["qwen3.8"].slots = { count: 1, persist: { slot: 0, skipIfClean: true } };
+    });
+    const applied = sched.applyConfig(changed);
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(
+      engines.running.has("llama:qwen3.8"),
+      true,
+      "waits for the running lease",
+    );
+    busy.release({ chat: { toolCalls: false } });
+    assert.deepEqual(await applied, { restarted: ["llama:qwen3.8"] });
+    assert.ok(
+      engines.events.includes("save:llama:qwen3.8"),
+      "saves the dirty slot before stopping",
+    );
+    assert.ok(engines.events.includes("stop:llama:qwen3.8"));
+    assert.ok(!engines.events.includes("stop:runtime:audio-cpu"));
+    // Home returns with the new launch
+    const l1 = await sched.enqueue({
+      key: "llama:qwen3.8",
+      cls: "chat",
+      lane: "0",
+      client: "studio",
+    }).granted;
+    assert.deepEqual(sched.resolveKey("llama:qwen3.8").lanes, ["0"]);
+    l1.release({ chat: { toolCalls: false } });
+
+    // 3. Removing the entry a queued task targets rejects that task and moves the device to the new home
+    const sdH = sched.enqueue({
+      key: "runtime:sd-main",
+      cls: "batch",
+      client: "studio",
+    });
+    const chatH = sched.enqueue({
+      key: "llama:qwen3.8",
+      cls: "chat",
+      lane: "0",
+      client: "studio",
+    });
+    const removed = makeConfig("single-client", (raw) => {
+      delete raw.enable["qwen3.8"];
+      delete raw.enable["big-moe"];
+      raw.devices.gpu0.home = "sd-main";
+    });
+    const chatL = await chatH.granted;
+    chatL.release({ chat: { toolCalls: false } });
+    const sdGranted = sdH.granted.then(
+      (l) => l,
+      () => null,
+    );
+    // The pending sd switch may already be in flight, so qwen3.8 is either stopped here or was swapped out already.
+    await sched.applyConfig(removed);
+    assert.equal(engines.running.has("llama:qwen3.8"), false);
+    assert.throws(
+      () => sched.resolveKey("llama:qwen3.8"),
+      /not an enabled llama entry/,
+    );
+    const sdL = await sdGranted;
+    assert.ok(
+      sdL,
+      "a queued task whose engine still exists is granted after the reload",
+    );
+    assert.equal(sdL!.instance!.key, "runtime:sd-main");
+    sdL!.release();
+    assert.throws(
+      () =>
+        sched.enqueue({ key: "llama:qwen3.8", cls: "chat", client: "studio" }),
+      /not an enabled llama entry/,
+    );
 
     await sched.shutdown();
   });
@@ -257,13 +537,24 @@ describe("Scheduler runtime (multi-device, exclusivity, CLI, prewarm, watchdogs)
     engines.foreignOn.set("gpu0", [4242]);
     const sched = new Scheduler(cfg, engines, noopLog);
 
-    const h = sched.enqueue({ key: "llama:qwen3.8", cls: "chat", client: "studio" });
-    await assert.rejects(() => h.granted, /processes model-service did not start/);
+    const h = sched.enqueue({
+      key: "llama:qwen3.8",
+      cls: "chat",
+      client: "studio",
+    });
+    await assert.rejects(
+      () => h.granted,
+      /processes model-service did not start/,
+    );
 
     // Clear foreign process and resume
     engines.foreignOn.delete("gpu0");
     sched.resume("gpu0");
-    const l = await sched.enqueue({ key: "llama:qwen3.8", cls: "chat", client: "studio" }).granted;
+    const l = await sched.enqueue({
+      key: "llama:qwen3.8",
+      cls: "chat",
+      client: "studio",
+    }).granted;
     assert.equal(l.instance!.key, "llama:qwen3.8");
     l.release();
 

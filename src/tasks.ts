@@ -99,7 +99,7 @@ function hungOf(err: unknown): { failed: true; hung?: string } {
 }
 
 export class Tasks {
-  private readonly cfg: ResolvedConfig;
+  private cfg: ResolvedConfig;
   private readonly store: Store;
   private readonly blobs: Blobs;
   private readonly engines: EngineManager;
@@ -230,6 +230,11 @@ export class Tasks {
     }
 
     throw new TaskError(400, `unsupported task kind "${String(o.kind)}"; expected "sd" or "cli"`);
+  }
+
+  /** Online reload: new submissions validate against `next`; a running task keeps the entry it started with. */
+  applyConfig(next: ResolvedConfig) {
+    this.cfg = next;
   }
 
   check(raw: unknown): Record<string, unknown> {

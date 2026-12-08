@@ -55,13 +55,19 @@ export interface ScopeStatus {
 const HOST_SCOPE = "*";
 
 export class ExclusivityGuard {
-  private readonly policy: ExclusivityPolicy;
+  private policy: ExclusivityPolicy;
   private readonly now: () => number;
   private readonly owners = new Map<string, OwnerState>();
 
   constructor(policy: ExclusivityPolicy, now: () => number = Date.now) {
     this.policy = policy;
     this.now = now;
+  }
+
+  /** Online reload: a mode change drops every owner since scopes no longer line up; other fields apply as-is. */
+  setPolicy(policy: ExclusivityPolicy) {
+    if (policy.mode !== this.policy.mode) this.owners.clear();
+    this.policy = policy;
   }
 
   private isExempt(client: string): boolean {

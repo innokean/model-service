@@ -4,7 +4,7 @@ import { resolve } from "node:path";
 import { monitorEventLoopDelay } from "node:perf_hooks";
 import { Audio } from "./audio.ts";
 import { Blobs } from "./blobs.ts";
-import { checkAvailability, cpuOverlaps, loadConfig, loraKey } from "./config/loader.ts";
+import { cpuOverlaps, loadConfig } from "./config/loader.ts";
 import { configPath } from "./config/paths.ts";
 import type { EnabledLlama } from "./config/types.ts";
 import { stopIsolated } from "./engines/isolation.ts";
@@ -14,7 +14,8 @@ import { Gateway } from "./gateway.ts";
 import { createHttpServer, isLoopback } from "./http.ts";
 import { Images } from "./images.ts";
 import { createLog } from "./log.ts";
-import { checkModels, loraPlan, modelPlan, SINGLETON_SOCKET } from "./models/index.ts";
+import { SINGLETON_SOCKET } from "./models/index.ts";
+import { computeUnavailable, Reloader } from "./reload.ts";
 import { Scheduler } from "./scheduler/index.ts";
 import { Store } from "./store.ts";
 import { Tasks } from "./tasks.ts";
@@ -38,11 +39,14 @@ async function main() {
   const argi = process.argv.indexOf("--config");
   const cfgPath = argi >= 0 && process.argv[argi + 1] ? resolve(process.argv[argi + 1]!) : configPath();
   const lock = await takeSingleton();
-  const cfg = loadConfig(cfgPath);
-
   const probe = new NvidiaSmi();
-  const gpus = Object.fromEntries(Object.entries(cfg.devices).filter(([, d]) => d.kind === "gpu"));
-  if (Object.keys(gpus).length) await probe.resolveDevices(gpus);
+  const load = async () => {
+    const c = loadConfig(cfgPath);
+    const gpus = Object.fromEntries(Object.entries(c.devices).filter(([, d]) => d.kind === "gpu"));
+    if (Object.keys(gpus).length) await probe.resolveDevices(gpus);
+    return c;
+  };
+  const cfg = await load();
 
   const log = createLog(cfg.dataRoot);
   log("service.start", { pid: process.pid, config: cfgPath, dataRoot: cfg.dataRoot, modelsDir: cfg.modelsDir });
@@ -63,28 +67,7 @@ async function main() {
   }
 
   // Offline availability + model link / provenance check per enabled recipe.
-  const unavailable = checkAvailability(cfg);
-  const markUnavailable = (key: string, msg: string) => unavailable.set(key, unavailable.has(key) ? `${unavailable.get(key)}; ${msg}` : msg);
-  for (const id of Object.keys(cfg.enabled)) {
-    const entry = cfg.enabled[id]!;
-    // sd adapters are optional per request, so each one gets its own availability key instead of blocking the recipe.
-    const optionalLoras = entry.adapter === "sd-recipe";
-    try {
-      const check = checkModels(modelPlan(cfg, [id], { loras: !optionalLoras }), cfg.modelsDir, cfg.sdRoot);
-      if (!check.ok) markUnavailable(id, `${check.errors.join("; ")}; run npm run models -- check ${id}`);
-    } catch (e) {
-      unavailable.set(id, (e as Error).message);
-    }
-    if (!optionalLoras) continue;
-    for (const loraId of Object.keys(entry.loras)) {
-      try {
-        const check = checkModels(loraPlan(cfg, id, loraId), cfg.modelsDir, cfg.sdRoot);
-        if (!check.ok) markUnavailable(loraKey(id, loraId), `${check.errors.join("; ")}; run npm run models -- check ${id}`);
-      } catch (e) {
-        markUnavailable(loraKey(id, loraId), (e as Error).message);
-      }
-    }
-  }
+  const unavailable = computeUnavailable(cfg);
   for (const [id, reason] of unavailable) log("config.unavailable", { id, reason });
   for (const warning of cpuOverlaps(cfg)) log("config.cpu_overlap", { warning });
 
@@ -126,7 +109,7 @@ async function main() {
     })();
   };
 
-  const http = createHttpServer({
+  const deps = {
     cfg,
     scheduler,
     gateway,
@@ -146,10 +129,21 @@ async function main() {
       activeTasks: tasks.activeCount(),
       unavailable: Object.fromEntries(unavailable),
     }),
+    reload: (trigger: string) => reloader.reload(trigger),
+  };
+  const http = createHttpServer(deps);
+  const reloader = new Reloader({
+    current: cfg,
+    load,
+    scheduler,
+    components: [engines, gateway, audio, tasks, images, { applyConfig: (next) => (deps.cfg = next) }],
+    unavailable,
+    log,
   });
 
   process.on("SIGTERM", shutdown);
   process.on("SIGINT", shutdown);
+  process.on("SIGHUP", () => void reloader.reload("SIGHUP").catch(() => {}));
   http.listen(cfg.listen.port, cfg.listen.host, () => log("service.listening", { host: cfg.listen.host, port: cfg.listen.port }));
 
   // Warm page cache for home llama models so swaps reload weights from RAM.

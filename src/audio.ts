@@ -58,7 +58,7 @@ async function readBody(req: IncomingMessage, limit: number): Promise<Buffer> {
 }
 
 export class Audio {
-  private readonly cfg: ResolvedConfig;
+  private cfg: ResolvedConfig;
   private readonly scheduler: Scheduler;
   private readonly log: Log;
   private readonly unavailable: Map<string, string>;
@@ -70,6 +70,10 @@ export class Audio {
     this.log = log;
     this.unavailable = unavailable;
     this.t = { ttsStallMs: 10_000, baseDeadlineMs: 15_000, ...timings };
+  }
+
+  applyConfig(next: ResolvedConfig) {
+    this.cfg = next;
   }
 
   models(): Json[] {

@@ -117,7 +117,7 @@ export function parseImageGenerationRequest(
 }
 
 export class Images {
-  private readonly cfg: ResolvedConfig;
+  private cfg: ResolvedConfig;
   private readonly tasks: Tasks;
   private readonly blobs: Blobs;
   private readonly unavailable: Map<string, string>;
@@ -129,6 +129,10 @@ export class Images {
     this.blobs = blobs;
     this.unavailable = unavailable;
     this.log = log;
+  }
+
+  applyConfig(next: ResolvedConfig) {
+    this.cfg = next;
   }
 
   models(): Json[] {

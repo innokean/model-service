@@ -1169,6 +1169,55 @@ export function fileIdentity(p: string): string {
   }
 }
 
+/**
+ * Everything that decides how the engine behind `key` is launched: binary, effective args or
+ * preset, env, devices, and isolation. Two configs with the same fingerprint can share a running
+ * engine across an online reload; a different one means the engine must restart. Null when `key`
+ * does not resolve in `cfg` (the entry or runtime was removed).
+ */
+export function launchFingerprint(cfg: ResolvedConfig, key: string): string | null {
+  const colon = key.indexOf(":");
+  if (colon <= 0) return null;
+  const kind = key.slice(0, colon);
+  const id = key.slice(colon + 1);
+  const digest = (parts: unknown) => createHash("sha256").update(JSON.stringify(parts)).digest("hex").slice(0, 16);
+  if (kind === "runtime") {
+    const rt = cfg.runtimes[id];
+    if (!rt) return null;
+    if (rt.adapter === "sd") return digest([rt.binaryPath, sdArgs(rt), rt.env, rt.devices, rt.isolation]);
+    return digest([rt.binaryPath, routerIni(cfg, rt.id), rt.env, rt.devices, rt.isolation, routerModels(cfg, rt.id).map((m) => [m.id, m.residency])]);
+  }
+  const e = cfg.enabled[id];
+  if (!e || e.adapter !== kind) return null;
+  switch (e.adapter) {
+    case "llama":
+      return digest([e.binaryPath, llamaArgs(e, cfg.slots.dir), e.env, e.devices, e.isolation]);
+    case "http":
+      return digest([e.binaryPath, e.command, Object.values(e.files).map((f) => f.path), e.env, e.devices, e.isolation, e.health]);
+    case "cli":
+      return digest([e.binaryPath, e.command, Object.values(e.files).map((f) => f.path), e.env, e.devices, e.isolation]);
+    default:
+      return null;
+  }
+}
+
+/** Differences between `current` and `next` that an online reload cannot apply; empty when reload is possible. */
+export function reloadBlockers(current: ResolvedConfig, next: ResolvedConfig): string[] {
+  const out: string[] = [];
+  const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
+  for (const k of ["dataRoot", "modelsDir", "sdRoot", "listen", "slots"] as const) {
+    if (!same(current[k], next[k])) out.push(k);
+  }
+  const ids = [...new Set([...Object.keys(current.devices), ...Object.keys(next.devices)])];
+  for (const id of ids) {
+    const a = current.devices[id];
+    const b = next.devices[id];
+    if (!a || !b) out.push(`devices.${id}`);
+    else if (a.kind !== b.kind || a.uuid !== b.uuid || a.cpus !== b.cpus) out.push(`devices.${id}`);
+  }
+  return out;
+}
+
 /** Fingerprint for slot files: model files, binary identity, and effective llama-server args. */
 export function slotFingerprint(e: EnabledLlama, args: string[]): string {
   const h = createHash("sha256");

@@ -6,7 +6,7 @@ import { dirname, join } from "node:path";
 import { describe, it } from "node:test";
 import { loadConfig } from "../config/loader.ts";
 import { repoRoot } from "../config/paths.ts";
-import { checkModels, modelPlan, serviceStopped } from "./index.ts";
+import { checkModels, modelPlan, serviceRunning } from "./index.ts";
 
 describe("models planner & checker", () => {
   it("deduplicates shared canonical files across qwen-image-21 and qwen-image-21-turbo", () => {
@@ -88,16 +88,16 @@ describe("models planner & checker", () => {
     }
   });
 
-  it("serviceStopped fails when the singleton socket is listening and succeeds once closed", async () => {
+  it("serviceRunning reports whether the singleton socket is listening", async () => {
     const sock = `\0model-service-test-${process.pid}-${Date.now()}`;
-    await serviceStopped(sock);
+    assert.equal(await serviceRunning(sock), false);
     const server = createServer();
     await new Promise<void>((res) => server.listen({ path: sock }, () => res()));
     try {
-      await assert.rejects(() => serviceStopped(sock), /model-service is running/);
+      assert.equal(await serviceRunning(sock), true);
     } finally {
       await new Promise<void>((res) => server.close(() => res()));
     }
-    await serviceStopped(sock);
+    assert.equal(await serviceRunning(sock), false);
   });
 });

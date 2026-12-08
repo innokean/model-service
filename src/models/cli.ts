@@ -4,7 +4,7 @@ import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { listRecipeTemplates, loadConfig } from "../config/loader.ts";
 import { configPath } from "../config/paths.ts";
-import { checkModels, checkWritableDirectory, ensureHfVenv, hfCommand, installModels, modelPlan, resolveHfBin } from "./index.ts";
+import { checkModels, checkWritableDirectory, ensureHfVenv, hfCommand, installModels, modelPlan, resolveHfBin, serviceRunning } from "./index.ts";
 import { prepareService, startService } from "../systemd.ts";
 
 export async function main(args = process.argv.slice(2)) {
@@ -61,8 +61,10 @@ export async function main(args = process.argv.slice(2)) {
     checkWritableDirectory(cfg.dataRoot);
   }
 
+  let installed = false;
   if ((command === "install" || command === "bootstrap") && !checkModels(plan, cfg.modelsDir, cfg.sdRoot).ok) {
     await installModels(plan, cfg.modelsDir, cfg.sdRoot);
+    installed = true;
   }
   const check = checkModels(plan, cfg.modelsDir, cfg.sdRoot);
   for (const line of check.lines) console.log(line);
@@ -74,7 +76,9 @@ export async function main(args = process.argv.slice(2)) {
     }
   }
   if (!check.ok) process.exitCode = 1;
-  else if (service) {
+  else if (installed && !service && (await serviceRunning().catch(() => false))) {
+    console.log("model-service is running; run `npm run modelctl -- reload` so it sees the new files.");
+  } else if (service) {
     await startService(service);
     console.log("Note: model-service.service is started for this session but not enabled at login.");
     console.log("To enable on login: systemctl --user enable model-service");

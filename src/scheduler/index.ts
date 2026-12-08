@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { routerLanes } from "../config/loader.ts";
+import { launchFingerprint, routerLanes } from "../config/loader.ts";
 import type { Cls, ResolvedConfig } from "../config/types.ts";
 import type { EngineManager, Instance } from "../engines/adapter.ts";
 import { sleep } from "../engines/proc.ts";
@@ -72,6 +72,8 @@ interface DeviceRuntime {
   switchOrdinal: number;
   currentGroup: string | null;
   running: Map<string, string>; // lane -> task id
+  /** Online reload is stopping this device's engine: queued work waits instead of being rejected. */
+  reloading: boolean;
   lastChat: { key: string; endedAt: number; toolCalls: boolean } | null;
   eager: { key: string; devices: string[]; cls: Cls } | null;
   prewarm: { key: string; devices: string[]; cls: Cls; setAt: number } | null;
@@ -82,7 +84,7 @@ interface DeviceRuntime {
 }
 
 export class Scheduler {
-  private readonly cfg: ResolvedConfig;
+  private cfg: ResolvedConfig;
   private readonly pool: DevicePool;
   private readonly exclusivity: ExclusivityGuard;
   private readonly log: Log;
@@ -114,6 +116,7 @@ export class Scheduler {
         switchOrdinal: 0,
         currentGroup: null,
         running: new Map(),
+        reloading: false,
         lastChat: null,
         eager: null,
         prewarm: null,
@@ -408,7 +411,7 @@ export class Scheduler {
       const freeLanes = cur ? allLanes.filter((l) => !d.running.has(l)) : [];
       devices[d.slot.id] = {
         id: d.slot.id,
-        available: d.slot.available,
+        available: d.slot.available && !d.reloading,
         transitioning: d.slot.transitioning,
         current: cur,
         currentGroup: d.currentGroup,
@@ -452,7 +455,7 @@ export class Scheduler {
     // Handle unavailable devices (reject waiting tasks & arm recheck timers)
     for (const d of this.devs.values()) {
       const s = d.slot;
-      if (s.transitioning || s.drained) continue;
+      if (s.transitioning || s.drained || d.reloading) continue;
       if (s.state === "blocked") {
         this.rejectWaitingOn(s.id, new RejectedError(503, `${s.id} is blocked: ${s.blockedReason}`));
         continue;
@@ -582,6 +585,62 @@ export class Scheduler {
     this.pool.unblock(d.slot);
     d.failedKeys.clear();
     this.pump();
+  }
+
+  /**
+   * Online reload. Engines whose launch fingerprint changed (or whose entry disappeared) are drained
+   * and stopped first, so no request ever runs against an engine that does not match the config it
+   * is resolved from; everything else keeps running. Returns the engine keys that were stopped.
+   */
+  async applyConfig(next: ResolvedConfig): Promise<{ restarted: string[] }> {
+    const isStale = (key: string | null) => key !== null && launchFingerprint(this.cfg, key) !== launchFingerprint(next, key);
+    const stale = new Set<string>();
+    const staleDevices = [...this.devs.values()].filter((d) => isStale(d.slot.currentKey));
+    for (const d of staleDevices) d.reloading = true;
+    await Promise.all(
+      staleDevices.map(async (d) => {
+        this.clearTimer(`wait:${d.slot.id}`);
+        const deadline = this.now() + this.cfg.policy.timeouts.drainTimeoutMs;
+        while ((d.running.size > 0 || d.slot.transitioning) && this.now() < deadline) await sleep(50);
+        if (d.running.size > 0) this.log("scheduler.reload_timeout", { device: d.slot.id, key: d.slot.currentKey, running: [...d.running.values()] });
+        while (d.slot.transitioning) await sleep(50);
+        // A switch that completed meanwhile may have landed an engine the new config keeps.
+        const key = d.slot.currentKey;
+        if (!isStale(key)) return;
+        stale.add(key!);
+        await this.pool.stopDevice(d.slot.id, true);
+        this.log("scheduler.reload_stopped", { device: d.slot.id, key });
+      }),
+    );
+
+    this.cfg = next;
+    this.pool.applyConfig(next);
+    this.exclusivity.setPolicy(next.policy.exclusivity);
+
+    const resolves = (key: string) => {
+      try {
+        return this.resolveKey(key);
+      } catch {
+        return null;
+      }
+    };
+    for (const d of this.devs.values()) {
+      if (d.lastChat && !resolves(d.lastChat.key)) d.lastChat = null;
+      if (d.eager && !resolves(d.eager.key)) d.eager = null;
+      if (d.prewarm && !resolves(d.prewarm.key)) d.prewarm = null;
+      d.failedKeys.clear();
+    }
+    for (const [sid, s] of this.sessionKeys) if (!resolves(s.key)) this.sessionKeys.delete(sid);
+    for (const t of [...this.tasks.values()]) {
+      if (t.state !== "ready" && t.state !== "blocked") continue;
+      const r = resolves(t.spec.key);
+      if (!r || r.devices.join() !== t.devices.join() || !r.lanes.includes(t.lane)) {
+        this.finish(t, "failed", new RejectedError(503, `${t.spec.key} was removed or moved by a configuration reload; retry`, 1000));
+      }
+    }
+    for (const d of staleDevices) d.reloading = false;
+    this.pump();
+    return { restarted: [...stale] };
   }
 
   async shutdown(): Promise<void> {

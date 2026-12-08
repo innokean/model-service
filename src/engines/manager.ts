@@ -42,6 +42,11 @@ export class LocalEngineManager implements EngineManager {
     this.probe = probe;
   }
 
+  /** Online reload: later starts, saves, and CLI runs resolve against `next`. */
+  applyConfig(next: ResolvedConfig) {
+    this.ctx.cfg = next;
+  }
+
   async start(key: string): Promise<Instance> {
     const colon = key.indexOf(":");
     if (colon <= 0) throw new StartError(`invalid engine key "${key}"`);

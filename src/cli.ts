@@ -7,6 +7,7 @@ import { configPath } from "./config/paths.ts";
  *   npm run modelctl -- status | registry
  *   npm run modelctl -- drain <device> | resume <device>
  *   npm run modelctl -- release [--force]
+ *   npm run modelctl -- reload
  *   npm run modelctl -- shutdown
  *   npm run modelctl -- clients [base-url]
  */
@@ -113,6 +114,9 @@ switch (cmd) {
   case "release":
     await post("/admin/release", { force: arg === "--force" || flag === "--force" });
     break;
+  case "reload":
+    await post("/admin/reload", {});
+    break;
   case "shutdown":
     await post("/admin/shutdown", {});
     break;
@@ -120,6 +124,6 @@ switch (cmd) {
     await clients(arg ?? local);
     break;
   default:
-    process.stderr.write("usage: modelctl status | registry | drain <device> | resume <device> | release [--force] | shutdown | clients [base-url]\n");
+    process.stderr.write("usage: modelctl status | registry | drain <device> | resume <device> | release [--force] | reload | shutdown | clients [base-url]\n");
     process.exitCode = 2;
 }

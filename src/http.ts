@@ -98,6 +98,8 @@ export interface HttpDeps {
   log: Log;
   status: () => Record<string, unknown>;
   shutdown: () => void;
+  /** Online config reload; rejects with RejectedError when the new config cannot be applied. */
+  reload?: (trigger: string) => Promise<unknown>;
 }
 
 export function createHttpServer(d: HttpDeps): Server {
@@ -229,6 +231,9 @@ async function handle(d: HttpDeps, hosts: Set<string>, req: IncomingMessage, res
       const force = body.force === true;
       return json(200, d.scheduler.releaseClient(undefined, force));
     }
+    case "POST /admin/reload":
+      if (!d.reload) throw new RejectedError(501, "reload is not available");
+      return json(200, await d.reload(`http:${client}`));
     case "POST /admin/shutdown":
       json(202, { ok: true });
       return d.shutdown();

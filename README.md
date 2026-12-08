@@ -97,12 +97,11 @@ journalctl --user -u model-service -f
 1. Add a template under `recipes/` (shared) or `recipes.local/` (gitignored local), or pick an existing template from `npm run setup -- recipes`. Give it a `description` and `tags` so clients can pick it from `GET /v1/models`. LoRA adapters go in the recipe's `loras` block (`{ "<id>": { "file": "hf://...", "strength": 0.8 } }`; GGUF for llama entries, any sd.cpp-supported format for `sd-recipe`); `models check/install` then covers them like any other file, and clients switch them on per request with `lora: [{ "id": "<id>", "strength": 0.8 }]`. See [docs/config-v2.md](docs/config-v2.md) §5 and §8.
 2. Make sure you have a private host config: `npm run setup -- init` and set `MODEL_SERVICE_CONFIG=config/host.local.json` in `.env`. (`npm run setup -- recipes enable/disable/publish` refuse to edit tracked `config/host.json`.)
 3. Enable the recipe (`npm run setup -- recipes enable ...` or edit `config/host.local.json` directly). A standalone `llama` entry is published under its own id by default (`--model-id` renames it, `--internal` skips it); router models, `http`, and `sd-recipe` entries are published explicitly with `recipes publish <id> --chat <public-id>` (or `--embeddings`, `--stt`, `--tts`, `--images`). An existing `enable.<id>` is never overwritten without `--force`.
-4. Stop the service, install missing model files, and start it again:
+4. Install missing model files and reload the running service (the installer only adds files, so the service may keep running):
 
 ```bash
-systemctl --user stop model-service
 npm run models -- install
-systemctl --user start model-service
+npm run modelctl -- reload
 curl -s http://127.0.0.1:8095/v1/models | jq '.data[] | {id, description, tags, available}'
 ```
 
@@ -110,7 +109,7 @@ curl -s http://127.0.0.1:8095/v1/models | jq '.data[] | {id, description, tags, 
 
 ### Updating `model-service` configuration or `.env`
 
-- **Host JSON edits only** (`config/host.local.json` — recipes, parameters, endpoints): `systemctl --user restart model-service` (install any newly added weights while stopped first).
+- **Host JSON edits only** (`config/host.local.json` — recipes, parameters, endpoints, policy, device homes): `npm run modelctl -- reload` (or `POST /admin/reload`, or `kill -HUP`). Only engines whose launch changed restart; everything else keeps running. The reload refuses (with the list of blockers) when `listen`, `dataRoot`, `modelsDir`, `slots`, or a device's hardware identity changed, so those still need `systemctl --user restart model-service`.
 - **`.env` / path / binary / device / `--config` changes** (values baked into the systemd unit):
 
 ```bash
@@ -167,7 +166,7 @@ One provider, several models, one `X-Client-Id`. Keep the primary model as the d
 npm run models -- list             # list enabled recipes and available templates
 npm run models -- check            # offline read-only check of canonical files and hard links
 npm run models -- install [id...]  # download missing files for all or selected enabled recipes
-npm run modelctl -- status         # inspect running daemon (or: registry / drain / resume / release / shutdown / clients)
+npm run modelctl -- status         # inspect running daemon (or: registry / drain / resume / release / reload / shutdown / clients)
 npm test                           # CPU / fake-engine test suite
 npm run typecheck                  # TypeScript strict check
 ```
