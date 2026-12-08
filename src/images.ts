@@ -1,7 +1,8 @@
 import { randomUUID } from "node:crypto";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import type { Blobs } from "./blobs.ts";
-import type { EnabledSdRecipe, ResolvedConfig, SdRuntimeSpec } from "./config/types.ts";
+import { LoraRequestError, loraView, validateLoraSelection } from "./config/loader.ts";
+import type { EnabledSdRecipe, LoraSelection, ResolvedConfig, SdRuntimeSpec } from "./config/types.ts";
 import type { Log } from "./log.ts";
 import { RejectedError } from "./scheduler/index.ts";
 import type { Tasks } from "./tasks.ts";
@@ -23,6 +24,7 @@ export interface ParsedImageRequest {
   height: number;
   responseFormat: "b64_json" | "url";
   seed?: number;
+  lora?: LoraSelection[];
 }
 
 export function parseImageGenerationRequest(
@@ -103,7 +105,15 @@ export function parseImageGenerationRequest(
     seed = body.seed;
   }
 
-  return { publicId, entry, prompt, n, width, height, responseFormat: rf, ...(seed !== undefined ? { seed } : {}) };
+  let lora: LoraSelection[] | null;
+  try {
+    lora = validateLoraSelection(entry, body.lora, unavailable);
+  } catch (e) {
+    if (e instanceof LoraRequestError) throw new RejectedError(400, e.message);
+    throw e;
+  }
+
+  return { publicId, entry, prompt, n, width, height, responseFormat: rf, ...(seed !== undefined ? { seed } : {}), ...(lora ? { lora } : {}) };
 }
 
 export class Images {
@@ -132,7 +142,7 @@ export class Images {
         created: 0,
         owned_by: "model-service",
         capabilities: ["image_generation"],
-        ...(sd ? { max_pixels: sd.limits.maxPixels, modes: sd.modes } : {}),
+        ...(sd ? { max_pixels: sd.limits.maxPixels, modes: sd.modes, loras: loraView(sd, this.unavailable) } : {}),
         available: !why,
         ...(why ? { reason: why } : {}),
       };
@@ -161,6 +171,7 @@ export class Images {
       height: parsed.height,
       n: parsed.n,
       ...(parsed.seed !== undefined ? { seed: parsed.seed } : {}),
+      ...(parsed.lora ? { lora: parsed.lora } : {}),
       priority: "interactive",
       label: `openai image ${parsed.publicId}`,
     });

@@ -278,6 +278,18 @@ All recipes share these common fields:
 - `files`: map of logical file keys → `ModelRef` (`"hf://org/repo/exact-file"`, `{ "source": "...", "revision": "...", "companions": [...], "name": "..." }`, or absolute local path in private recipes).
 - `requires` *(optional)*: list of other recipe keys needed by this recipe.
 - `description` *(optional string)* and `tags` *(optional string[])*: discovery metadata surfaced on `GET /v1/models` and `GET /api` records. `enable.<id>` may override either.
+- `loras` *(optional, `llama`, `llama-router-model`, `sd-recipe`)*: LoRA adapters a request may switch on, keyed by a short id:
+
+  ```json
+  "loras": {
+    "painterly": { "file": "hf://org/repo/painterly.safetensors", "strength": 0.8, "description": "Oil-paint look" },
+    "medical":   { "file": "hf://org/repo/med-lora.gguf" }
+  }
+  ```
+
+  `file` is a `ModelRef` like any `files` entry (so `npm run models -- check/install` covers adapters and shares canonical files); `strength` is the default applied when a request names the adapter without one (`1` if omitted; sd allows `[-2, 2]`, llama `[0, 2]`). Adapters are recipe-level only (`enable.<id>` cannot add or override them) and never become part of the base model: a request without `lora` always runs the plain model.
+  - **sd**: each adapter is hard-linked under `derived/sdroot/loras/` and passed to `sd-server` per request as `lora: [{ path, multiplier }]`. A missing adapter file disables only that adapter (`available: false` with a reason in discovery), not the recipe.
+  - **llama / llama-router-model**: every adapter is loaded at startup at scale 0 (`--lora-scaled a:0,b:0`, or `lora-scaled = ...` in the router preset) and activated per request; files must be GGUF (convert with `convert_lora_to_gguf.py` by hand) and a missing adapter marks the whole entry unavailable. Adapters cannot be combined with `slots.persist` (a saved KV cache does not record which adapters produced it); `--lora`, `--lora-scaled`, and `--lora-init-without-apply` are owned flags.
 
 ### 5.1 `llama` (Single-Model `llama-server`)
 
@@ -469,7 +481,8 @@ The `endpoints` block decouples public API names from internal enabled recipe ID
 - `endpoints.openai.chat`: maps OpenAI `model` IDs (and optional aliases) → enabled `llama` or `http` IDs.
 - `endpoints.openai.embeddings`: maps embedding model IDs → enabled IDs.
 - `endpoints.openai.stt` / `tts`: maps audio IDs → enabled `llama-router-model` or `http` IDs.
-- `endpoints.openai.images`: OpenAI `POST /v1/images/generations` bindings → enabled `sd-recipe` IDs (listed in `GET /v1/models` with `capabilities: ["image_generation"]`). Accepts `prompt` (required), `model` (defaults to first binding), `n` (1–16), `size` (`"auto"` or `"<W>x<H>"` within recipe `limits.maxPixels`), `response_format` (`"b64_json"` default or `"url"`), optional `seed` extension, and optional `Idempotency-Key` header; delegates synchronously to `/api/tasks`.
+- `endpoints.openai.images`: OpenAI `POST /v1/images/generations` bindings → enabled `sd-recipe` IDs (listed in `GET /v1/models` with `capabilities: ["image_generation"]`). Accepts `prompt` (required), `model` (defaults to first binding), `n` (1–16), `size` (`"auto"` or `"<W>x<H>"` within recipe `limits.maxPixels`), `response_format` (`"b64_json"` default or `"url"`), optional `seed` and `lora` extensions, and optional `Idempotency-Key` header; delegates synchronously to `/api/tasks`.
+- `lora` request extension (`POST /v1/chat/completions`, `POST /v1/images/generations`, `POST /api/tasks` with `kind: "sd"`): `[{ "id": "<adapter id>", "strength": 0.8 }]` (chat clients may say `scale`), at most 4 per request, ids from the model's `loras` list in `GET /v1/models` / `GET /api` / `GET /api/registry` (`id`, `strength`, `range`, `available`, `reason`). Omitted `strength` uses the recipe default; `[]` or an absent field means the base model; naming an adapter on a model that declares none, an unknown or unavailable id, or an out-of-range strength is a 400. Chat requests are rewritten to llama-server's positional `[{ id: <index>, scale }]` form; sd tasks store the resolved strengths so a replay renders the same image.
 - Runtime discovery: `GET /` and `GET /api` return a compact JSON index of live routes, capabilities, and `X-Client-Id` exclusivity metadata; `GET /openapi.json` serves an OpenAPI 3.1.0 schema populated with the active config's model and recipe IDs.
 - `endpoints.upstream`: maps `/upstream/<name>/*` → enabled `runtime` or `http`/`llama` IDs (acquires scheduler lease, loads engine if needed, proxies raw HTTP).
 - `endpoints.roles`: app-specific role hints (e.g., `judge`, `enhance:qwen-t2i`) advertised via `GET /api/registry`; every target must be an enabled chat-capable entry (same predicate as `endpoints.openai.chat`). `npm run setup -- check` warns when a role target has no chat alias.
@@ -491,7 +504,7 @@ The `endpoints` block decouples public API names from internal enabled recipe ID
    - `isolation.mode: "systemd-scope"` verifies `systemd-run --user` availability at startup; `"container"` verifies the configured container runtime.
 2. **Machine availability checks (per-recipe degraded marking, never crashes startup):**
    - Binary executability, canonical model files, HF 40-char commit-pin provenance checks, and `derived/sdroot/` hard-link integrity are verified offline per enabled recipe.
-   - Missing or conflicting files mark *only* the affected enabled IDs unavailable in `GET /v1/models` and `GET /api/registry` with the exact remediation command (`model-service models check <id>`).
+   - Missing or conflicting files mark *only* the affected enabled IDs unavailable in `GET /v1/models` and `GET /api/registry` with the exact remediation command (`model-service models check <id>`). A missing sd adapter marks only that adapter (`lora:<entry>:<adapter>`) unavailable.
 3. **Model installer integration:**
    - `npm run models -- list` lists all enabled recipes (and available templates in `recipes/`).
    - `npm run models -- check` / `install` defaults to all entries in `host.json`'s `enable` block (replacing the separate `install` array, while still accepting explicit IDs on the command line).

@@ -199,6 +199,23 @@ export interface EntryMeta {
   tags: string[];
 }
 
+/** A LoRA adapter declared by a recipe (`loras.<id>`), resolved to its canonical file. */
+export interface LoraSpec {
+  ref: ModelRef;
+  file: ResolvedFile;
+  /** sd only: category-relative link id under sdRuntime.modelDir (`loras/...`). */
+  modelId?: string;
+  /** Default strength when a request names the adapter without one. */
+  strength: number;
+  description?: string;
+}
+
+/** Request-side adapter selection after validation: `[{ id, strength }]` in request order. */
+export interface LoraSelection {
+  id: string;
+  strength: number;
+}
+
 export interface EnabledLlama extends EntryMeta {
   id: string;
   recipeId: string;
@@ -225,6 +242,8 @@ export interface EnabledLlama extends EntryMeta {
   thinking?: ThinkingSpec;
   /** Started with `--embeddings`: serves /v1/embeddings only, never chat. */
   embeddings: boolean;
+  /** Adapters loaded at scale 0 (`--lora-scaled`) and activated per request via `lora`. */
+  loras: Record<string, LoraSpec>;
 }
 
 export interface EnabledLlamaRouterModel extends EntryMeta {
@@ -247,6 +266,8 @@ export interface EnabledLlamaRouterModel extends EntryMeta {
     stt?: SttCapability;
     tts?: TtsCapability;
   };
+  /** Adapters written as `lora-scaled = a:0,b:0` in the router preset and activated per request via `lora`. */
+  loras: Record<string, LoraSpec>;
 }
 
 export interface EnabledSdRecipe extends EntryMeta {
@@ -259,6 +280,8 @@ export interface EnabledSdRecipe extends EntryMeta {
   fileRefs: Record<string, ModelRef>;
   /** Category-relative model paths under sdRuntime.modelDir. */
   models: Record<string, string>;
+  /** Adapters linked under `loras/` and applied per request via `lora`; never part of `models`. */
+  loras: Record<string, LoraSpec>;
   sample: Record<string, unknown>;
   limits: { maxPixels: number; maxInputImages: number };
   modes: ("generate" | "edit")[];

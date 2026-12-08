@@ -2,7 +2,8 @@ import { randomInt, randomUUID } from "node:crypto";
 import { readdirSync, rmSync, statfsSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { SHA, sha256, type Blobs } from "./blobs.ts";
-import type { Cls, EnabledCli, EnabledSdRecipe, ResolvedConfig, SdRuntimeSpec } from "./config/types.ts";
+import { LoraRequestError, validateLoraSelection } from "./config/loader.ts";
+import type { Cls, EnabledCli, EnabledSdRecipe, LoraSelection, ResolvedConfig, SdRuntimeSpec } from "./config/types.ts";
 import { EngineHungError, type EngineManager } from "./engines/adapter.ts";
 import { CliInputError, validateCliInputs } from "./engines/cli.ts";
 import { SdClient } from "./engines/sd.ts";
@@ -28,6 +29,11 @@ export class TaskError extends Error {
   }
 }
 
+/** sd-server addresses adapters relative to `loras/`, so strip the category from the link id. */
+export function sdLoraPath(entry: EnabledSdRecipe, loraId: string): string {
+  return entry.loras[loraId]!.modelId!.replace(/^loras\//, "");
+}
+
 export interface SdTaskBody {
   kind: "sd";
   idempotencyKey: string;
@@ -41,6 +47,8 @@ export interface SdTaskBody {
   strength?: number;
   references?: string[];
   sample?: Record<string, unknown>;
+  /** Adapters by recipe `loras` id; strengths are filled in at submit so a replay renders the same image. */
+  lora?: LoraSelection[];
   priority?: "interactive" | "batch";
   sessionId?: string;
   label?: string;
@@ -161,6 +169,13 @@ export class Tasks {
       for (const b of [...refs, ...(o.initImage ? [o.initImage] : [])]) {
         if (!this.blobs.has(b)) throw new TaskError(400, `blob ${b} has not been uploaded`);
       }
+      let lora: LoraSelection[] | null;
+      try {
+        lora = validateLoraSelection(entry, o.lora, this.unavailable);
+      } catch (e) {
+        if (e instanceof LoraRequestError) throw new TaskError(400, e.message);
+        throw e;
+      }
       return {
         kind: "sd",
         idempotencyKey: idem,
@@ -174,6 +189,7 @@ export class Tasks {
         ...(typeof o.strength === "number" ? { strength: o.strength } : {}),
         ...(refs.length ? { references: refs as string[] } : {}),
         ...(o.sample && typeof o.sample === "object" && !Array.isArray(o.sample) ? { sample: o.sample as Record<string, unknown> } : {}),
+        ...(lora ? { lora } : {}),
         priority,
         ...(typeof o.sessionId === "string" ? { sessionId: o.sessionId } : {}),
         ...(typeof o.label === "string" ? { label: o.label } : {}),
@@ -419,6 +435,7 @@ export class Tasks {
             ...(initB64 ? { init_image: initB64, ...(body.strength !== undefined ? { strength: body.strength } : {}) } : {}),
             ...(refs.length ? { ref_images: refs } : {}),
             model: { recipe: entry.sdRecipe, models: entry.models },
+            ...(body.lora?.length ? { lora: body.lora.map((l) => ({ path: sdLoraPath(entry, l.id), multiplier: l.strength })) } : {}),
           });
           r.sdJobs.set(job0.id, sd);
           const timeout = Math.min(body.deadlineMs ?? rt.renderTimeoutMs, rt.renderTimeoutMs);

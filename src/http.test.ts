@@ -73,13 +73,19 @@ describe("HTTP end-to-end (chat, exclusivity, audio, blobs, sd+cli tasks, upstre
       const mAudio = join(tmp, "audio.gguf");
       const mDiff = join(tmp, "diff.safetensors");
       const mUpscale = join(tmp, "up.bin");
-      for (const f of [mChat, mAudio, mDiff, mUpscale]) writeFileSync(f, "weights");
+      const mStyleLora = join(tmp, "style.safetensors");
+      const mMedLora = join(tmp, "med.gguf");
+      for (const f of [mChat, mAudio, mDiff, mUpscale, mStyleLora, mMedLora]) writeFileSync(f, "weights");
 
       const recipesDir = join(tmp, "recipes");
       mkdirSync(join(recipesDir, "t"), { recursive: true });
       writeFileSync(
         join(recipesDir, "t/chat.json"),
         JSON.stringify({ adapter: "llama", binary: "llama", name: "Chat", description: "General chat", tags: ["general"], files: { model: mChat }, context: 8192 }),
+      );
+      writeFileSync(
+        join(recipesDir, "t/chat-lora.json"),
+        JSON.stringify({ adapter: "llama", binary: "llama", name: "Chat+LoRA", files: { model: mChat }, context: 8192, loras: { med: { file: mMedLora, strength: 0.75 } } }),
       );
       writeFileSync(
         join(recipesDir, "t/audio.json"),
@@ -99,6 +105,7 @@ describe("HTTP end-to-end (chat, exclusivity, audio, blobs, sd+cli tasks, upstre
           sample: { sample_steps: 4 },
           limits: { maxPixels: 1024 * 1024, maxInputImages: 4 },
           modes: ["generate", "edit"],
+          loras: { style: { file: mStyleLora, strength: 0.8 } },
         }),
       );
       writeFileSync(
@@ -126,6 +133,7 @@ describe("HTTP end-to-end (chat, exclusivity, audio, blobs, sd+cli tasks, upstre
         const key = arg("--api-key");
         const preset = arg("--models-preset");
         const isRouter = !!preset;
+        const loraNote = (body) => (body.lora ? " lora=" + JSON.stringify(body.lora) + " loaded=" + arg("--lora-scaled") : "");
         const states = {};
         if (isRouter) {
           const ini = fs.readFileSync(preset, "utf8");
@@ -175,11 +183,11 @@ describe("HTTP end-to-end (chat, exclusivity, audio, blobs, sd+cli tasks, upstre
               const body = JSON.parse(raw.toString("utf8"));
               if (body.stream) {
                 res.writeHead(200, { "Content-Type": "text/event-stream" });
-                res.write("data: " + JSON.stringify({ model: "internal", choices: [{ delta: { content: "slot=" + body.id_slot }, finish_reason: "stop" }] }) + "\\n\\n");
+                res.write("data: " + JSON.stringify({ model: "internal", choices: [{ delta: { content: "slot=" + body.id_slot + loraNote(body) }, finish_reason: "stop" }] }) + "\\n\\n");
                 return res.end("data: [DONE]\\n\\n");
               }
               res.writeHead(200, { "Content-Type": "application/json" });
-              return res.end(JSON.stringify({ model: "internal", choices: [{ message: { content: "slot=" + body.id_slot }, finish_reason: "stop" }] }));
+              return res.end(JSON.stringify({ model: "internal", choices: [{ message: { content: "slot=" + body.id_slot + loraNote(body) }, finish_reason: "stop" }] }));
             }
             res.writeHead(404); res.end();
           });
@@ -207,7 +215,8 @@ describe("HTTP end-to-end (chat, exclusivity, audio, blobs, sd+cli tasks, upstre
             req.on("end", () => {
               const body = JSON.parse(Buffer.concat(chunks).toString("utf8"));
               const id = "sd-" + body.seed;
-              jobs.set(id, { id, status: "completed", result: { images: [{ index: 0, b64_json: Buffer.from("PNG:" + body.prompt + ":" + body.seed).toString("base64") }] }, error: null });
+              const lora = body.lora ? ":" + body.lora.map((l) => l.path + "@" + l.multiplier).join(",") : "";
+              jobs.set(id, { id, status: "completed", result: { images: [{ index: 0, b64_json: Buffer.from("PNG:" + body.prompt + ":" + body.seed + lora).toString("base64") }] }, error: null });
               res.writeHead(200, { "Content-Type": "application/json" });
               res.end(JSON.stringify({ id }));
             });
@@ -258,7 +267,7 @@ describe("HTTP end-to-end (chat, exclusivity, audio, blobs, sd+cli tasks, upstre
           },
           enable: {
             qwen: { recipe: "t/chat", devices: ["gpu0"], slots: { count: 2, window: "shared", sideReserve: 1024, routing: "tools-on-0", persist: { slot: 0, skipIfClean: true } } },
-            medgemma: { recipe: "t/chat", devices: ["gpu0"], slots: { count: 1 }, description: "Medical specialist", tags: ["medical", "consult"] },
+            medgemma: { recipe: "t/chat-lora", devices: ["gpu0"], slots: { count: 1 }, description: "Medical specialist", tags: ["medical", "consult"] },
             "demo-sd": { recipe: "t/sd", runtime: "sd-main" },
             lfm3: { recipe: "t/audio", runtime: "audio-cpu", residency: "pinned" },
             upscale: { recipe: "t/cli", devices: ["gpu0"] },
@@ -303,7 +312,7 @@ describe("HTTP end-to-end (chat, exclusivity, audio, blobs, sd+cli tasks, upstre
         // 1. Discovery (GET /, GET /api, GET /openapi.json), Registry & Models
         const rootIndex = (await (await fetch(`${base}/`)).json()) as {
           service: string;
-          capabilities: { openai: { images: { id: string }[] } };
+          capabilities: { openai: { images: { id: string }[]; chat: { id: string; loras?: { id: string }[] }[] } };
           routes: { method: string; path: string }[];
         };
         assert.equal(rootIndex.service, "model-service");
@@ -345,12 +354,14 @@ describe("HTTP end-to-end (chat, exclusivity, audio, blobs, sd+cli tasks, upstre
         // Router-hosted models are listed next to standalone profiles with their runtime's devices.
         assert.deepEqual(reg.profiles.map((p) => p.id), ["qwen", "medgemma"]);
         assert.deepEqual(reg.routerModels, [
-          { id: "lfm3", runtime: "audio-cpu", devices: ["cpu"], residency: "pinned", chat: false, embeddings: false, context: 4096, unavailable: null },
+          { id: "lfm3", runtime: "audio-cpu", devices: ["cpu"], residency: "pinned", chat: false, embeddings: false, context: 4096, loras: [], unavailable: null },
         ]);
         assert.equal(registryView(cfg, new Map([["lfm3", "missing weights"]])).routerModels[0]!.unavailable, "missing weights");
         assert.equal(registryView(cfg, new Map([["runtime:audio-cpu", "no binary"]])).routerModels[0]!.unavailable, "no binary");
 
-        const models = (await (await fetch(`${base}/v1/models`)).json()) as { data: { id: string; capabilities?: string[]; description?: string; tags?: string[] }[] };
+        const models = (await (await fetch(`${base}/v1/models`)).json()) as {
+          data: { id: string; capabilities?: string[]; description?: string; tags?: string[]; loras?: unknown[] }[];
+        };
         assert.deepEqual(models.data.map((m) => m.id).sort(), ["demo-sd", "lfm3", "medgemma-chat", "qwen-chat"]);
         assert.deepEqual(
           models.data.filter((m) => m.capabilities?.includes("chat")).map((m) => [m.id, m.description, m.tags]),
@@ -359,6 +370,11 @@ describe("HTTP end-to-end (chat, exclusivity, audio, blobs, sd+cli tasks, upstre
         const imgModel = models.data.find((m) => m.id === "demo-sd");
         assert.deepEqual(imgModel?.capabilities, ["image_generation"]);
         assert.deepEqual(models.data.find((m) => m.id === "qwen-chat")?.capabilities, ["chat"]);
+        // Adapters are discoverable per model with their default strength and engine range.
+        assert.deepEqual(imgModel?.loras, [{ id: "style", strength: 0.8, range: [-2, 2], available: true }]);
+        assert.deepEqual(models.data.find((m) => m.id === "medgemma-chat")?.loras, [{ id: "med", strength: 0.75, range: [0, 2], available: true }]);
+        assert.deepEqual(models.data.find((m) => m.id === "qwen-chat")?.loras, []);
+        assert.deepEqual(rootIndex.capabilities.openai.chat.find((c) => c.id === "medgemma-chat")?.loras?.map((l) => l.id), ["med"]);
 
         // 2. Chat with tools -> slot 0; side call without tools -> slot 1; streaming rewrites model id
         const rTool = (await (
@@ -404,6 +420,28 @@ describe("HTTP end-to-end (chat, exclusivity, audio, blobs, sd+cli tasks, upstre
         assert.equal(await ask("qwen-chat"), "qwen-chat");
         assert.equal(gpu0().current, "llama:qwen");
         assert.equal(gpu0().returnTarget, "llama:qwen");
+
+        // 2c. Adapters on chat: ids become llama-server positions over the adapters loaded at scale 0;
+        // a model without adapters refuses the field, and the base model answers when it is omitted.
+        const chatLora = async (model: string, lora: unknown) =>
+          fetch(`${base}/v1/chat/completions`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json", "X-Client-Id": "studio", "X-Session-Id": "s1" },
+            body: JSON.stringify({ model, messages: [{ role: "user", content: "q" }], ...(lora === undefined ? {} : { lora }) }),
+          });
+        const withMed = (await (await chatLora("medgemma-chat", [{ id: "med", scale: 0.5 }])).json()) as { choices: [{ message: { content: string } }] };
+        assert.equal(withMed.choices[0].message.content, `slot=undefined lora=[{"id":0,"scale":0.5}] loaded=${mMedLora}:0`);
+        const defaultMed = (await (await chatLora("medgemma-chat", [{ id: "med" }])).json()) as { choices: [{ message: { content: string } }] };
+        assert.equal(defaultMed.choices[0].message.content, `slot=undefined lora=[{"id":0,"scale":0.75}] loaded=${mMedLora}:0`);
+        const noLora = (await (await chatLora("medgemma-chat", [])).json()) as { choices: [{ message: { content: string } }] };
+        assert.equal(noLora.choices[0].message.content, "slot=undefined");
+        const badLora = await chatLora("medgemma-chat", [{ id: "nope" }]);
+        assert.equal(badLora.status, 400);
+        assert.match(await badLora.text(), /unknown adapter .*nope.*; declared: med/);
+        const noneDeclared = await chatLora("qwen-chat", [{ id: "med" }]);
+        assert.equal(noneDeclared.status, 400);
+        assert.match(await noneDeclared.text(), /declares no adapters/);
+        assert.equal(await ask("qwen-chat"), "qwen-chat");
 
         // 3. Exclusivity: hermes gets 503 resource_busy while studio owns the service
         const conflict = await fetch(`${base}/v1/chat/completions`, {
@@ -493,6 +531,38 @@ describe("HTTP end-to-end (chat, exclusivity, audio, blobs, sd+cli tasks, upstre
         const imgUrl = (await imgUrlRes.json()) as { data: [{ url: string }] };
         assert.match(imgUrl.data[0].url, /\/api\/blobs\/[0-9a-f]{64}$/);
         assert.equal(await (await fetch(imgUrl.data[0].url)).text(), "PNG:green frog:19");
+
+        // 5c. Adapters on images: ids become sd-server `lora` paths relative to loras/ with the
+        // declared or requested multiplier; the durable task body stores the resolved strength.
+        const imgLoraRes = await fetch(`${base}/v1/images/generations`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "X-Client-Id": "studio" },
+          body: JSON.stringify({ model: "demo-sd", prompt: "lora owl", size: "512x512", seed: 23, lora: [{ id: "style", strength: -0.5 }] }),
+        });
+        assert.equal(imgLoraRes.status, 200, await imgLoraRes.clone().text());
+        const imgLora = (await imgLoraRes.json()) as { data: [{ b64_json: string }] };
+        assert.equal(Buffer.from(imgLora.data[0].b64_json, "base64").toString("utf8"), "PNG:lora owl:23:local/style.safetensors@-0.5");
+        const taskLoraRes = await fetch(`${base}/api/tasks`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "X-Client-Id": "studio" },
+          body: JSON.stringify({ kind: "sd", idempotencyKey: "k-lora", recipe: "demo-sd", prompt: "lora fox", width: 512, height: 512, seed: 29, lora: [{ id: "style" }] }),
+        });
+        assert.equal(taskLoraRes.status, 202, await taskLoraRes.clone().text());
+        const taskLora = (await taskLoraRes.json()) as { id: string };
+        const doneLora = (await (await fetch(`${base}/api/tasks/${taskLora.id}/wait?timeoutMs=5000`)).json()) as {
+          state: string;
+          body: { lora?: unknown };
+          result: { images: [{ blob: string }] };
+        };
+        assert.equal(doneLora.state, "committed");
+        assert.equal(await (await fetch(`${base}/api/blobs/${doneLora.result.images[0].blob}`)).text(), "PNG:lora fox:29:local/style.safetensors@0.8");
+        const badStrength = await fetch(`${base}/v1/images/generations`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "X-Client-Id": "studio" },
+          body: JSON.stringify({ model: "demo-sd", prompt: "x", lora: [{ id: "style", strength: 9 }] }),
+        });
+        assert.equal(badStrength.status, 400);
+        assert.match(await badStrength.text(), /\[-2, 2\]/);
 
         const badImgModel = await fetch(`${base}/v1/images/generations`, {
           method: "POST",

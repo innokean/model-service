@@ -18,6 +18,8 @@ export interface ImgGenRequest {
   sample_params?: Record<string, unknown>;
   output_format?: "png";
   model?: { recipe: string; models: Record<string, string> };
+  /** Adapter list; `path` is relative to the runtime's `loras/` directory. */
+  lora?: { path: string; multiplier: number }[];
 }
 
 export interface SdJob {

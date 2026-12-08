@@ -1,6 +1,9 @@
 import assert from "node:assert/strict";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
+import { loraPlan, modelPlan } from "../models/index.ts";
 import {
   advertisedContext,
   canServeChat,
@@ -14,8 +17,10 @@ import {
   iniLinesFromArgs,
   llamaArgs,
   loadConfig,
+  loraKey,
   parseHostConfig,
   routerIni,
+  validateLoraSelection,
   routerLanes,
   sdArgs,
   slotFingerprint,
@@ -338,5 +343,110 @@ describe("v2 config loader", () => {
     const fp1 = slotFingerprint(qwen, llamaArgs(qwen, cfg.slots.dir));
     const fp2 = slotFingerprint(qwen, [...llamaArgs(qwen, cfg.slots.dir), "--flash-attn"]);
     assert.notEqual(fp1, fp2);
+  });
+
+  it("declares LoRA adapters per recipe: sd links under loras/, llama loads them at scale 0, requests pick by id", () => {
+    const tmp = mkdtempSync(join(tmpdir(), "ms-lora-"));
+    try {
+      const rdir = join(tmp, "recipes", "t");
+      mkdirSync(rdir, { recursive: true });
+      const sdRecipe = {
+        adapter: "sd-recipe",
+        sdRecipe: "demo",
+        files: { diffusion_model: "hf://org/base/base.safetensors" },
+        loras: {
+          style: { file: "hf://org/loras/style.safetensors", strength: 0.8, description: "Painterly" },
+          local: { file: join(tmp, "local.safetensors"), strength: -1 },
+        },
+      };
+      const llamaRecipe = {
+        adapter: "llama",
+        files: { model: "hf://org/llm/model.gguf" },
+        context: 4096,
+        loras: { med: { file: "hf://org/adapters/med.gguf" }, law: { file: "hf://org/adapters/law.gguf", strength: 0.5 } },
+      };
+      writeFileSync(join(rdir, "sd.json"), JSON.stringify(sdRecipe));
+      writeFileSync(join(rdir, "llm.json"), JSON.stringify(llamaRecipe));
+      const host = () => {
+        const h = baseHost() as Record<string, unknown>;
+        h.recipeDirs = [join(tmp, "recipes"), "recipes"];
+        (h.enable as Record<string, unknown>)["demo-sd"] = { recipe: "t/sd", runtime: "sd-main" };
+        (h.enable as Record<string, unknown>)["llm-solo"] = { recipe: "t/llm", devices: ["gpu0"] };
+        (h.enable as Record<string, unknown>)["llm-router"] = { recipe: "t/llm", runtime: "audio-cpu" };
+        return h;
+      };
+      const cfg = parseHostConfig(host(), "lora.json", { rootDir: repoRoot });
+
+      // sd: adapters resolve to loras/ link ids and never join `models`.
+      const sd = cfg.enabled["demo-sd"] as EnabledSdRecipe;
+      assert.deepEqual(Object.keys(sd.loras), ["style", "local"]);
+      assert.equal(sd.loras.style!.modelId, "loras/org/loras/style.safetensors");
+      assert.equal(sd.loras.local!.modelId, "loras/local/local.safetensors");
+      assert.equal(sd.loras.style!.strength, 0.8);
+      assert.equal(sd.loras.style!.description, "Painterly");
+      assert.equal(Object.keys(sd.models).includes("lora"), false);
+
+      // llama: every adapter is loaded at scale 0 in declaration order, standalone and in the router preset.
+      const solo = cfg.enabled["llm-solo"] as EnabledLlama;
+      const args = llamaArgs(solo, "/tmp/slots");
+      const scaled = args[args.indexOf("--lora-scaled") + 1]!;
+      assert.equal(scaled, `${solo.loras.med!.file.path}:0,${solo.loras.law!.file.path}:0`);
+      assert.equal(solo.loras.med!.strength, 1);
+      const router = cfg.enabled["llm-router"] as EnabledLlamaRouterModel;
+      assert.match(routerIni(cfg, "audio-cpu"), new RegExp(`\\[llm-router\\]\\n(.*\\n)*?lora-scaled = ${router.loras.med!.file.path}:0,`));
+
+      // Model plan: adapters are part of `models check` but a startup check can leave sd adapters out.
+      const planIds = modelPlan(cfg, ["demo-sd"]).map((r) => r.path);
+      assert.ok(planIds.includes(sd.loras.style!.file.path));
+      assert.equal(modelPlan(cfg, ["demo-sd"], { loras: false }).some((r) => r.path === sd.loras.style!.file.path), false);
+      const onlyStyle = loraPlan(cfg, "demo-sd", "style");
+      assert.equal(onlyStyle.length, 1);
+      assert.deepEqual(onlyStyle[0]!.links, [join((cfg.runtimes["sd-main"] as SdRuntimeSpec).modelDir, "loras/org/loras/style.safetensors")]);
+      assert.ok(modelPlan(cfg, ["llm-solo"]).some((r) => r.path === solo.loras.law!.file.path));
+
+      // Availability: a missing sd adapter disables only itself; a missing llama adapter blocks the entry.
+      const have = new Set([sd.files.diffusion_model!.path, solo.model, sd.loras.local!.file.path, join((cfg.runtimes["sd-main"] as SdRuntimeSpec).modelDir, sd.models.diffusion_model!), join((cfg.runtimes["sd-main"] as SdRuntimeSpec).modelDir, "loras/local/local.safetensors")]);
+      const avail = checkAvailability(cfg, { executable: () => true, file: (p) => have.has(p) });
+      assert.equal(avail.has("demo-sd"), false);
+      assert.match(avail.get(loraKey("demo-sd", "style"))!, /missing\/unreadable adapter file/);
+      assert.equal(avail.has(loraKey("demo-sd", "local")), false);
+      assert.match(avail.get("llm-solo")!, /adapter med/);
+
+      // Request selection: ids map to declared adapters, defaults fill strengths, ranges differ per engine.
+      assert.deepEqual(validateLoraSelection(sd, [{ id: "local" }, { id: "style", strength: 1.5 }], new Map()), [
+        { id: "local", strength: -1 },
+        { id: "style", strength: 1.5 },
+      ]);
+      assert.equal(validateLoraSelection(sd, [], new Map()), null);
+      assert.equal(validateLoraSelection(sd, undefined, new Map()), null);
+      assert.throws(() => validateLoraSelection(sd, [{ id: "nope" }], new Map()), /unknown adapter "nope"/);
+      assert.throws(() => validateLoraSelection(sd, [{ id: "style" }, { id: "style" }], new Map()), /listed twice/);
+      assert.throws(() => validateLoraSelection(sd, [{ id: "style", strength: 3 }], new Map()), /\[-2, 2\]/);
+      assert.throws(() => validateLoraSelection(sd, [{ id: "style" }], avail), /unavailable/);
+      assert.deepEqual(validateLoraSelection(solo, [{ id: "law", scale: 0.25 }], new Map()), [{ id: "law", strength: 0.25 }]);
+      assert.throws(() => validateLoraSelection(solo, [{ id: "med", strength: -0.1 }], new Map()), /\[0, 2\]/);
+      assert.throws(() => validateLoraSelection(cfg.enabled["qwen3.8"] as EnabledLlama, [{ id: "x" }], new Map()), /declares no adapters/);
+
+      // Config guards.
+      const persisted = host();
+      (persisted.enable as Record<string, unknown>)["llm-solo"] = { recipe: "t/llm", devices: ["gpu0"], slots: { persist: { slot: 0 } } };
+      assert.throws(() => parseHostConfig(persisted, "lora.json", { rootDir: repoRoot }), /persisted slot/);
+      const byHand = host();
+      (byHand.enable as Record<string, unknown>)["llm-solo"] = { recipe: "t/llm", devices: ["gpu0"], args: ["--lora", "/x.gguf"] };
+      assert.throws(() => parseHostConfig(byHand, "lora.json", { rootDir: repoRoot }), /owned by model-service/);
+      writeFileSync(join(rdir, "bad-ext.json"), JSON.stringify({ ...llamaRecipe, loras: { med: { file: "hf://org/adapters/med.safetensors" } } }));
+      const badExt = host();
+      (badExt.enable as Record<string, unknown>)["llm-solo"] = { recipe: "t/bad-ext", devices: ["gpu0"] };
+      assert.throws(() => parseHostConfig(badExt, "lora.json", { rootDir: repoRoot }), /must be GGUF/);
+      writeFileSync(join(rdir, "bad-strength.json"), JSON.stringify({ ...sdRecipe, loras: { style: { file: "hf://org/loras/style.safetensors", strength: 5 } } }));
+      const badStrength = host();
+      (badStrength.enable as Record<string, unknown>)["demo-sd"] = { recipe: "t/bad-strength", runtime: "sd-main" };
+      assert.throws(() => parseHostConfig(badStrength, "lora.json", { rootDir: repoRoot }), /strength: expected a number in \[-2, 2\]/);
+      const hostOverride = host();
+      (hostOverride.enable as Record<string, unknown>)["demo-sd"] = { recipe: "t/sd", runtime: "sd-main", loras: {} };
+      assert.throws(() => parseHostConfig(hostOverride, "lora.json", { rootDir: repoRoot }), /loras: unknown configuration key/);
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
   });
 });

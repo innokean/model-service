@@ -94,7 +94,7 @@ journalctl --user -u model-service -f
 
 ### Adding new recipes
 
-1. Add a template under `recipes/` (shared) or `recipes.local/` (gitignored local), or pick an existing template from `npm run setup -- recipes`. Give it a `description` and `tags` so clients can pick it from `GET /v1/models`.
+1. Add a template under `recipes/` (shared) or `recipes.local/` (gitignored local), or pick an existing template from `npm run setup -- recipes`. Give it a `description` and `tags` so clients can pick it from `GET /v1/models`. LoRA adapters go in the recipe's `loras` block (`{ "<id>": { "file": "hf://...", "strength": 0.8 } }`; GGUF for llama entries, any sd.cpp-supported format for `sd-recipe`); `models check/install` then covers them like any other file, and clients switch them on per request with `lora: [{ "id": "<id>", "strength": 0.8 }]`. See [docs/config-v2.md](docs/config-v2.md) §5 and §8.
 2. Make sure you have a private host config: `npm run setup -- init` and set `MODEL_SERVICE_CONFIG=config/host.local.json` in `.env`. (`npm run setup -- recipes enable/disable/publish` refuse to edit tracked `config/host.json`.)
 3. Enable the recipe (`npm run setup -- recipes enable ...` or edit `config/host.local.json` directly). A standalone `llama` entry is published under its own id by default (`--model-id` renames it, `--internal` skips it); router models, `http`, and `sd-recipe` entries are published explicitly with `recipes publish <id> --chat <public-id>` (or `--embeddings`, `--stt`, `--tts`, `--images`). An existing `enable.<id>` is never overwritten without `--force`.
 4. Stop the service, install missing model files, and start it again:
@@ -127,7 +127,7 @@ Explore the live server at any time without reading source code:
 - `GET /` or `GET /api`: compact JSON index of routes, capabilities, enabled models/recipes, and `X-Client-Id` exclusivity metadata.
 - `GET /openapi.json`: OpenAPI 3.1 schema populated with the active config's models and recipes.
 - `GET /api/registry` and `GET /api/status`: detailed device/runtime/recipe metadata and live scheduler state.
-- OpenAI-compatible endpoints: `GET /v1/models`, `POST /v1/chat/completions`, `POST /v1/embeddings`, `POST /v1/images/generations`, `POST /v1/audio/transcriptions`, `POST /v1/audio/speech`. Chat and embeddings calls take a priority class via `X-Priority` or a `model` suffix (`<id>:chat|interactive|batch`); `:interactive` consults another model without changing the model the GPU returns to when idle.
+- OpenAI-compatible endpoints: `GET /v1/models`, `POST /v1/chat/completions`, `POST /v1/embeddings`, `POST /v1/images/generations`, `POST /v1/audio/transcriptions`, `POST /v1/audio/speech`. Chat and embeddings calls take a priority class via `X-Priority` or a `model` suffix (`<id>:chat|interactive|batch`); `:interactive` consults another model without changing the model the GPU returns to when idle. Chat, image, and sd task requests accept a `lora` list naming adapters from the model's `loras` record in `GET /v1/models`.
 - Durable async tasks & blobs: `POST /api/tasks` (image generate/edit and CLI recipes; requires `X-Client-Id`), `GET /api/tasks/{id}/wait`, `PUT`/`GET /api/blobs/{sha256}`, plus scheduled `/upstream/<name>/*` passthrough.
 
 ### Agent harnesses (OpenCode, Hermes, etc.)

@@ -4,7 +4,7 @@ import { resolve } from "node:path";
 import { monitorEventLoopDelay } from "node:perf_hooks";
 import { Audio } from "./audio.ts";
 import { Blobs } from "./blobs.ts";
-import { checkAvailability, cpuOverlaps, loadConfig } from "./config/loader.ts";
+import { checkAvailability, cpuOverlaps, loadConfig, loraKey } from "./config/loader.ts";
 import { configPath } from "./config/paths.ts";
 import type { EnabledLlama } from "./config/types.ts";
 import { stopIsolated } from "./engines/isolation.ts";
@@ -14,7 +14,7 @@ import { Gateway } from "./gateway.ts";
 import { createHttpServer, isLoopback } from "./http.ts";
 import { Images } from "./images.ts";
 import { createLog } from "./log.ts";
-import { checkModels, modelPlan, SINGLETON_SOCKET } from "./models/index.ts";
+import { checkModels, loraPlan, modelPlan, SINGLETON_SOCKET } from "./models/index.ts";
 import { Scheduler } from "./scheduler/index.ts";
 import { Store } from "./store.ts";
 import { Tasks } from "./tasks.ts";
@@ -64,16 +64,25 @@ async function main() {
 
   // Offline availability + model link / provenance check per enabled recipe.
   const unavailable = checkAvailability(cfg);
+  const markUnavailable = (key: string, msg: string) => unavailable.set(key, unavailable.has(key) ? `${unavailable.get(key)}; ${msg}` : msg);
   for (const id of Object.keys(cfg.enabled)) {
+    const entry = cfg.enabled[id]!;
+    // sd adapters are optional per request, so each one gets its own availability key instead of blocking the recipe.
+    const optionalLoras = entry.adapter === "sd-recipe";
     try {
-      const plan = modelPlan(cfg, [id]);
-      const check = checkModels(plan, cfg.modelsDir, cfg.sdRoot);
-      if (!check.ok) {
-        const msg = `${check.errors.join("; ")}; run npm run models -- check ${id}`;
-        unavailable.set(id, unavailable.has(id) ? `${unavailable.get(id)}; ${msg}` : msg);
-      }
+      const check = checkModels(modelPlan(cfg, [id], { loras: !optionalLoras }), cfg.modelsDir, cfg.sdRoot);
+      if (!check.ok) markUnavailable(id, `${check.errors.join("; ")}; run npm run models -- check ${id}`);
     } catch (e) {
       unavailable.set(id, (e as Error).message);
+    }
+    if (!optionalLoras) continue;
+    for (const loraId of Object.keys(entry.loras)) {
+      try {
+        const check = checkModels(loraPlan(cfg, id, loraId), cfg.modelsDir, cfg.sdRoot);
+        if (!check.ok) markUnavailable(loraKey(id, loraId), `${check.errors.join("; ")}; run npm run models -- check ${id}`);
+      } catch (e) {
+        markUnavailable(loraKey(id, loraId), (e as Error).message);
+      }
     }
   }
   for (const [id, reason] of unavailable) log("config.unavailable", { id, reason });

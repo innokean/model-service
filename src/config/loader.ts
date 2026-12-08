@@ -18,6 +18,8 @@ import type {
   IsolationMode,
   IsolationSpec,
   LlamaRouterRuntimeSpec,
+  LoraSelection,
+  LoraSpec,
   ModelRef,
   PolicySpec,
   ResolvedConfig,
@@ -49,7 +51,13 @@ export const OWNED_LLAMA_FLAGS = [
   "-ctxcp", "--ctx-checkpoints", "--swa-checkpoints",
   "--port", "--host", "--api-key", "--api-key-file", "--slot-save-path",
   "--embedding", "--embeddings",
+  "--lora", "--lora-scaled", "--lora-init-without-apply",
 ];
+
+/** Per-request adapter strength bounds by engine; sd allows negative (subtractive) multipliers. */
+export const LORA_RANGES = { sd: [-2, 2], llama: [0, 2] } as const;
+export const MAX_LORAS_PER_REQUEST = 4;
+const LORA_ID = /^[a-zA-Z0-9][a-zA-Z0-9_.-]*$/;
 
 export const OWNED_SD_FLAGS = [
   "--listen-ip", "-l", "--listen-port", "--model-dir", "--backend", "--auto-fit", "--hires-upscalers-dir",
@@ -150,6 +158,51 @@ function parseFiles(raw: unknown, at: string, modelsDir: string): { fileRefs: Re
     }
   }
   return { fileRefs, files };
+}
+
+/**
+ * Recipe `loras: { "<id>": { file, strength?, description? } }`. Adapters resolve like `files`
+ * entries but stay out of `files`/`models`: they are optional per request, so a missing adapter
+ * never blocks the base model. sd adapters get a `loras/...` link id; llama adapters must be GGUF
+ * and their paths must survive `--lora-scaled a:0,b:0` (no `,` `:` `"`).
+ */
+function parseLoras(raw: unknown, at: string, modelsDir: string, engine: "sd" | "llama"): Record<string, LoraSpec> {
+  if (raw === undefined) return {};
+  const o = obj(raw, at);
+  const out: Record<string, LoraSpec> = {};
+  const [lo, hi] = LORA_RANGES[engine];
+  for (const [id, v] of Object.entries(o)) {
+    const lat = `${at}.${id}`;
+    if (!LORA_ID.test(id)) throw new ConfigError(`${lat}: adapter id must match ${LORA_ID}`);
+    const item = obj(v, lat);
+    checkKeys(item, new Set(["file", "strength", "description"]), lat);
+    if (item.file === undefined) throw new ConfigError(`${lat}.file: required`);
+    const ref = parseModelRef(item.file, `${lat}.file`);
+    let file: ResolvedFile;
+    try {
+      file = resolveFile(ref, modelsDir);
+    } catch (e) {
+      throw new ConfigError(`${lat}.file: ${(e as Error).message}`);
+    }
+    const strength = item.strength === undefined ? 1 : item.strength;
+    if (typeof strength !== "number" || !Number.isFinite(strength) || strength < lo || strength > hi) {
+      throw new ConfigError(`${lat}.strength: expected a number in [${lo}, ${hi}]`);
+    }
+    let modelId: string | undefined;
+    if (engine === "sd") {
+      try {
+        modelId = sdModelId("lora", ref, modelsDir);
+      } catch (e) {
+        throw new ConfigError(`${lat}.file: ${(e as Error).message}`);
+      }
+    } else {
+      if (!file.path.endsWith(".gguf")) throw new ConfigError(`${lat}.file: llama adapters must be GGUF (${file.path})`);
+      if (/[,:"]/.test(file.path)) throw new ConfigError(`${lat}.file: path may not contain ",", ":" or '"' (${file.path})`);
+    }
+    const description = optStr(item, "description", lat);
+    out[id] = { ref, file, ...(modelId ? { modelId } : {}), strength, ...(description !== undefined ? { description } : {}) };
+  }
+  return out;
 }
 
 function parseIsolation(raw: unknown, base: IsolationSpec | null, at: string): IsolationSpec {
@@ -443,7 +496,7 @@ export function iniLinesFromArgs(args: string[], at: string): string[] {
 /** Shared llama recipe keys (standalone or attached to a router runtime). */
 const LLAMA_RECIPE_KEYS = new Set([
   "adapter", "binary", "name", "description", "tags", "files", "context", "ctxCheckpoints", "args", "env",
-  "input", "tools", "thinking", "embeddings", "defaults", "requires",
+  "input", "tools", "thinking", "embeddings", "defaults", "requires", "loras",
 ]);
 
 export interface LoadOptions {
@@ -629,6 +682,7 @@ export function parseHostConfig(raw: unknown, cfgPath: string, options: LoadOpti
         ...(memMiB !== undefined ? { memMiB } : {}),
         args,
         capabilities,
+        loras: parseLoras(rec.loras, `recipe ${recipeId}.loras`, modelsDir, "llama"),
       } satisfies EnabledLlamaRouterModel;
       continue;
     }
@@ -668,6 +722,10 @@ export function parseHostConfig(raw: unknown, cfgPath: string, options: LoadOpti
         thinking = { budgetTokens: int(to, "budgetTokens", `${at}.thinking`, undefined, 1), budgetMessage: str(to, "budgetMessage", `${at}.thinking`) };
       }
       const embeddings = eo.embeddings !== undefined ? bool(eo, "embeddings", at, false) : bool(rec, "embeddings", `recipe ${recipeId}`, false);
+      const loras = parseLoras(rec.loras, `recipe ${recipeId}.loras`, modelsDir, "llama");
+      if (Object.keys(loras).length && slotsSpec.persist !== "none") {
+        throw new ConfigError(`${at}.slots.persist: adapters (recipe ${recipeId}.loras) cannot be combined with a persisted slot; a saved KV cache does not record which adapters produced it`);
+      }
       enabled[id] = {
         ...parseMeta(rec, eo, `recipe ${recipeId}`, at),
         id,
@@ -692,9 +750,10 @@ export function parseHostConfig(raw: unknown, cfgPath: string, options: LoadOpti
         tools: bool(rec, "tools", `recipe ${recipeId}`, true),
         ...(thinking ? { thinking } : {}),
         embeddings,
+        loras,
       } satisfies EnabledLlama;
     } else if (adapter === "llama-router-model") {
-      checkKeys(rec, new Set(["adapter", "description", "tags", "files", "ctxSize", "memMiB", "capabilities", "args", "requires"]), `recipe ${recipeId}`);
+      checkKeys(rec, new Set(["adapter", "description", "tags", "files", "ctxSize", "memMiB", "capabilities", "args", "requires", "loras"]), `recipe ${recipeId}`);
       checkKeys(eo, new Set(["recipe", "runtime", "residency", "ctxSize", "memMiB", "capabilities", "args", "description", "tags"]), at);
       const runtimeId = str(eo, "runtime", at);
       const rt = runtimes[runtimeId];
@@ -724,9 +783,10 @@ export function parseHostConfig(raw: unknown, cfgPath: string, options: LoadOpti
         ...(memMiB !== undefined ? { memMiB } : {}),
         args,
         capabilities,
+        loras: parseLoras(rec.loras, `recipe ${recipeId}.loras`, modelsDir, "llama"),
       } satisfies EnabledLlamaRouterModel;
     } else if (adapter === "sd-recipe") {
-      checkKeys(rec, new Set(["adapter", "description", "tags", "sdRecipe", "files", "sample", "limits", "modes", "enhancer", "requires"]), `recipe ${recipeId}`);
+      checkKeys(rec, new Set(["adapter", "description", "tags", "sdRecipe", "files", "sample", "limits", "modes", "enhancer", "requires", "loras"]), `recipe ${recipeId}`);
       checkKeys(eo, new Set(["recipe", "runtime", "description", "tags", "sample", "limits", "modes", "enhancer"]), at);
       const runtimeId = str(eo, "runtime", at);
       const rt = runtimes[runtimeId];
@@ -760,6 +820,7 @@ export function parseHostConfig(raw: unknown, cfgPath: string, options: LoadOpti
         fileRefs,
         files,
         models,
+        loras: parseLoras(rec.loras, `recipe ${recipeId}.loras`, modelsDir, "sd"),
         sample: { ...obj(rec.sample ?? {}, `recipe ${recipeId}.sample`), ...obj(eo.sample ?? {}, `${at}.sample`) },
         limits: {
           maxPixels: int(lim, "maxPixels", `${at}.limits`, 1024 * 1024, 65536),
@@ -1012,8 +1073,21 @@ export function llamaArgs(e: EnabledLlama, slotDir: string): string[] {
   args.push("--ctx-checkpoints", String(e.ctxCheckpoints));
   if (e.slots.persist !== "none") args.push("--slot-save-path", slotDir);
   if (e.embeddings) args.push("--embeddings");
+  const loras = loraScaledArg(e.loras);
+  if (loras) args.push("--lora-scaled", loras);
   args.push("--no-webui", ...e.args);
   return args;
+}
+
+/** `--lora-scaled` value: every adapter loaded at scale 0 so a request without `lora` is the plain base model. */
+export function loraScaledArg(loras: Record<string, LoraSpec>): string | null {
+  const parts = Object.values(loras).map((l) => `${l.file.path}:0`);
+  return parts.length ? parts.join(",") : null;
+}
+
+/** Adapter positions as llama-server numbers them: declaration order in the recipe. */
+export function loraIndex(loras: Record<string, LoraSpec>, id: string): number {
+  return Object.keys(loras).indexOf(id);
 }
 
 /** llama-server --models-preset ini file for a llama-router runtime. */
@@ -1026,6 +1100,8 @@ export function routerIni(cfg: ResolvedConfig, runtimeId: string): string {
     lines.push("", `[${m.id}]`, `model = ${m.model}`, `ctx-size = ${m.ctxSize}`);
     if (m.mmproj) lines.push(`mmproj = ${m.mmproj}`);
     if (m.capabilities.embeddings) lines.push("embeddings = true");
+    const loras = loraScaledArg(m.loras);
+    if (loras) lines.push(`lora-scaled = ${loras}`);
     lines.push(...iniLinesFromArgs(m.args, `enable.${m.id}.args`));
   }
   return lines.join("\n") + "\n";
@@ -1216,7 +1292,85 @@ export function checkAvailability(
         const link = join(rt.modelDir, rel);
         if (!fileOk(link)) add(e.id, `missing sd link ${slot}: ${link}`);
       }
+      // sd adapters are optional per request: a missing one disables only that adapter.
+      for (const [loraId, l] of Object.entries(e.loras)) {
+        if (!fileOk(l.file.path)) add(loraKey(e.id, loraId), `missing/unreadable adapter file: ${l.file.path}`);
+        const link = join(rt.modelDir, l.modelId!);
+        if (!fileOk(link)) add(loraKey(e.id, loraId), `missing sd link: ${link}`);
+      }
+    } else if (e.adapter === "llama" || e.adapter === "llama-router-model") {
+      // llama loads every declared adapter at startup, so a missing one blocks the whole entry.
+      for (const [loraId, l] of Object.entries(e.loras)) {
+        if (!fileOk(l.file.path)) add(e.id, `missing/unreadable adapter ${loraId}: ${l.file.path}`);
+      }
     }
+  }
+  return out;
+}
+
+/** `unavailable` map key for one sd adapter of one entry. */
+export function loraKey(entryId: string, loraId: string): string {
+  return `lora:${entryId}:${loraId}`;
+}
+
+/** Adapter list for discovery surfaces (`/api`, `/api/registry`, `/v1/models`). */
+export function loraView(
+  entry: EnabledLlama | EnabledLlamaRouterModel | EnabledSdRecipe,
+  unavailable: Map<string, string>,
+): { id: string; strength: number; range: [number, number]; description?: string; available: boolean; reason?: string }[] {
+  const [lo, hi] = LORA_RANGES[entry.adapter === "sd-recipe" ? "sd" : "llama"];
+  return Object.entries(entry.loras).map(([id, l]) => {
+    const why = unavailable.get(loraKey(entry.id, id));
+    return {
+      id,
+      strength: l.strength,
+      range: [lo, hi],
+      ...(l.description ? { description: l.description } : {}),
+      available: !why,
+      ...(why ? { reason: why } : {}),
+    };
+  });
+}
+
+export class LoraRequestError extends Error {
+  readonly status = 400;
+}
+
+/**
+ * Validate a request's `lora` field against an entry's declared adapters. Accepts
+ * `[{ id, strength? }]` (chat clients may say `scale`); `[]`/undefined means the base model.
+ * Returns adapters in request order with defaults applied, or null when none were requested.
+ */
+export function validateLoraSelection(
+  entry: EnabledLlama | EnabledLlamaRouterModel | EnabledSdRecipe,
+  raw: unknown,
+  unavailable: Map<string, string>,
+): LoraSelection[] | null {
+  if (raw === undefined || raw === null) return null;
+  if (!Array.isArray(raw)) throw new LoraRequestError('"lora" must be an array of { id, strength? }');
+  if (!raw.length) return null;
+  const declared = Object.keys(entry.loras);
+  if (!declared.length) throw new LoraRequestError(`"${entry.id}" declares no adapters`);
+  if (raw.length > MAX_LORAS_PER_REQUEST) throw new LoraRequestError(`at most ${MAX_LORAS_PER_REQUEST} adapters per request`);
+  const engine = entry.adapter === "sd-recipe" ? "sd" : "llama";
+  const [lo, hi] = LORA_RANGES[engine];
+  const seen = new Set<string>();
+  const out: LoraSelection[] = [];
+  for (const item of raw) {
+    const o = typeof item === "object" && item !== null && !Array.isArray(item) ? (item as Json) : null;
+    if (!o || typeof o.id !== "string") throw new LoraRequestError('each "lora" item needs a string "id"');
+    const spec = entry.loras[o.id];
+    if (!spec) throw new LoraRequestError(`unknown adapter "${o.id}" for "${entry.id}"; declared: ${declared.join(", ")}`);
+    if (seen.has(o.id)) throw new LoraRequestError(`adapter "${o.id}" listed twice`);
+    seen.add(o.id);
+    const why = unavailable.get(loraKey(entry.id, o.id));
+    if (why) throw new LoraRequestError(`adapter "${o.id}" is unavailable: ${why}`);
+    const rawStrength = o.strength ?? o.scale;
+    const strength = rawStrength === undefined || rawStrength === null ? spec.strength : rawStrength;
+    if (typeof strength !== "number" || !Number.isFinite(strength) || strength < lo || strength > hi) {
+      throw new LoraRequestError(`adapter "${o.id}": strength must be a number in [${lo}, ${hi}]`);
+    }
+    out.push({ id: o.id, strength });
   }
   return out;
 }

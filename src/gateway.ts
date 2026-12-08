@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import type { IncomingMessage, ServerResponse } from "node:http";
-import { advertisedContext, routerLane } from "./config/loader.ts";
+import { advertisedContext, loraIndex, LoraRequestError, loraView, routerLane, validateLoraSelection } from "./config/loader.ts";
 import type { Cls, EnabledHttp, EnabledLlama, EnabledLlamaRouterModel, ResolvedConfig } from "./config/types.ts";
 import { clientForRouter } from "./engines/llama-router.ts";
 import type { Log } from "./log.ts";
@@ -209,6 +209,7 @@ export class Gateway {
           input_modalities: e.input,
           tools: e.tools,
           thinking: e.thinking ? { switch: "chat_template_kwargs.enable_thinking", defaultBudgetTokens: e.thinking.budgetTokens } : null,
+          loras: loraView(e, this.unavailable),
           available: !why,
           ...(why ? { reason: why } : {}),
         });
@@ -225,6 +226,7 @@ export class Gateway {
           input_modalities: e.mmproj ? ["text", "image"] : ["text"],
           tools: false,
           thinking: null,
+          loras: loraView(e, this.unavailable),
           available: !why,
           ...(why ? { reason: why } : {}),
         });
@@ -299,6 +301,19 @@ export class Gateway {
     const entry = this.cfg.enabled[entryId] as EnabledLlama | EnabledLlamaRouterModel | EnabledHttp;
     if (this.unavailable.has(entry.id)) {
       return send(503, openAiError(503, `model "${publicId}" is unavailable: ${this.unavailable.get(entry.id)}`));
+    }
+
+    // Adapters: clients name them by recipe id; llama-server wants `[{ id: <position>, scale }]`
+    // over every adapter loaded via --lora-scaled. Unlisted adapters stay at scale 0.
+    if (body.lora !== undefined && entry.adapter !== "http") {
+      try {
+        const picked = validateLoraSelection(entry, body.lora, this.unavailable);
+        if (picked) body = { ...body, lora: picked.map((l) => ({ id: loraIndex(entry.loras, l.id), scale: l.strength })) };
+        else delete body.lora;
+      } catch (e) {
+        if (e instanceof LoraRequestError) return send(400, openAiError(400, e.message));
+        throw e;
+      }
     }
 
     const session = sessionOf(req.headers, body);

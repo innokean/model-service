@@ -1,3 +1,4 @@
+import { loraView, MAX_LORAS_PER_REQUEST } from "./config/loader.ts";
 import type { EnabledCli, EnabledHttp, EnabledSdRecipe, ResolvedConfig } from "./config/types.ts";
 
 /**
@@ -23,6 +24,7 @@ export function apiIndex(cfg: ResolvedConfig, unavailable: Map<string, string>) 
         target,
         ...(e?.description ? { description: e.description } : {}),
         tags: e?.tags ?? [],
+        ...(e && "loras" in e ? { loras: loraView(e, unavailable) } : {}),
         available: !reason,
         ...(reason ? { reason } : {}),
       };
@@ -58,6 +60,7 @@ export function apiIndex(cfg: ResolvedConfig, unavailable: Map<string, string>) 
         modes: r.modes,
         maxPixels: r.limits.maxPixels,
         maxInputImages: r.limits.maxInputImages,
+        loras: loraView(r, unavailable),
         available: !why(r.id, `runtime:${r.runtime}`),
       })),
       cliRecipes: cliRecipes.map((c) => ({
@@ -130,6 +133,16 @@ export function openApiSpec(cfg: ResolvedConfig, _unavailable: Map<string, strin
     .map((e) => e.id);
 
   const stringEnum = (vals: string[]) => (vals.length ? { type: "string", enum: vals } : { type: "string" });
+  const loraSchema = {
+    type: "array",
+    maxItems: MAX_LORAS_PER_REQUEST,
+    description: "Adapters to apply, by the ids a model lists under `loras` in /v1/models; omit for the base model",
+    items: {
+      type: "object",
+      required: ["id"],
+      properties: { id: { type: "string" }, strength: { type: "number", description: "Defaults to the adapter's declared strength" } },
+    },
+  };
   /** A public model id, optionally suffixed with a priority class (`<id>:chat|interactive|batch`). */
   const modelWithPriority = (vals: string[]) => ({
     type: "string",
@@ -176,6 +189,7 @@ export function openApiSpec(cfg: ResolvedConfig, _unavailable: Map<string, strin
                     messages: { type: "array", items: { type: "object" } },
                     stream: { type: "boolean" },
                     tools: { type: "array", items: { type: "object" } },
+                    lora: loraSchema,
                   },
                 },
               },
@@ -219,6 +233,7 @@ export function openApiSpec(cfg: ResolvedConfig, _unavailable: Map<string, strin
                     size: { type: "string", default: "auto", description: '"auto" (1024x1024) or "<width>x<height>" within recipe maxPixels' },
                     response_format: { type: "string", enum: ["b64_json", "url"], default: "b64_json" },
                     seed: { type: "integer", description: "Optional extension for reproducible renders" },
+                    lora: loraSchema,
                   },
                 },
               },
@@ -316,6 +331,7 @@ export function openApiSpec(cfg: ResolvedConfig, _unavailable: Map<string, strin
                         initImage: { type: "string", description: "sha256 of uploaded blob for image editing" },
                         strength: { type: "number" },
                         references: { type: "array", items: { type: "string" }, description: "sha256 blob IDs" },
+                        lora: loraSchema,
                         priority: { type: "string", enum: ["interactive", "batch"], default: "interactive" },
                       },
                     },

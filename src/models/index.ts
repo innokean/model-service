@@ -80,45 +80,80 @@ function referenceFiles(ref: ModelRef, modelsDirPath: string, link?: string): (R
   }));
 }
 
+export interface PlanOptions {
+  /** Include recipe `loras` adapters (default true). Startup checks sd entries without them, since sd adapters are optional per request. */
+  loras?: boolean;
+}
+
 /**
  * Build a deduplicated requirement plan for the selected enabled IDs (defaults to all enabled entries).
  * Multiple recipes sharing canonical HF files produce one canonical requirement with all derived links.
  */
-export function modelPlan(cfg: ResolvedConfig, requested?: string[]): Requirement[] {
+export function modelPlan(cfg: ResolvedConfig, requested?: string[], options: PlanOptions = {}): Requirement[] {
   const allIds = Object.keys(cfg.enabled);
   const chosen = requested && requested.length ? (requested.includes("all") ? allIds : requested) : allIds;
   if (!chosen.length) throw new Error("no enabled recipes selected; enable recipes in host.json or pass IDs");
   for (const id of chosen) {
     if (!cfg.enabled[id]) throw new Error(`unknown enabled recipe "${id}"; available: ${allIds.join(", ")}`);
   }
-
-  const files = new Map<string, Requirement>();
-  const links = new Map<string, string>();
-
+  const items: PlanItem[] = [];
   for (const id of chosen) {
     const entry = cfg.enabled[id]!;
     const sdDir = entry.adapter === "sd-recipe" ? (cfg.runtimes[entry.runtime] as SdRuntimeSpec).modelDir : undefined;
-
     for (const [slot, ref] of Object.entries(entry.fileRefs)) {
-      const link = sdDir ? join(sdDir, sdModelId(slot, ref, cfg.modelsDir)) : undefined;
-      for (const file of referenceFiles(ref, cfg.modelsDir, link)) {
-        const old = files.get(file.path);
-        if (old && (old.source !== file.source || old.revision !== file.revision)) {
-          throw new Error(
-            `incompatible requests for ${file.path}: ${old.source}@${old.revision ?? "unpinned"} and ${file.source}@${file.revision ?? "unpinned"}`,
-          );
-        }
-        const item = old ?? { ...file, selections: [], links: [] };
-        if (!item.selections.includes(id)) item.selections.push(id);
-        for (const target of file.links) {
-          if (sdDir && !inside(sdDir, target)) throw new Error(`companion link escapes sd root: ${target}`);
-          const prior = links.get(target);
-          if (prior && prior !== file.path) throw new Error(`sd model id collision: ${target}`);
-          links.set(target, file.path);
-          if (!item.links.includes(target)) item.links.push(target);
-        }
-        files.set(file.path, item);
+      items.push({ id, ref, ...(sdDir ? { sdDir, modelId: sdModelId(slot, ref, cfg.modelsDir) } : {}) });
+    }
+    if (options.loras !== false && "loras" in entry) {
+      for (const loraId of Object.keys(entry.loras)) items.push(loraItem(cfg, id, loraId));
+    }
+  }
+  return planItems(cfg, items);
+}
+
+/** Requirement plan for one adapter of one entry: what `models check <id>` would report for it alone. */
+export function loraPlan(cfg: ResolvedConfig, entryId: string, loraId: string): Requirement[] {
+  return planItems(cfg, [loraItem(cfg, entryId, loraId)]);
+}
+
+interface PlanItem {
+  id: string;
+  ref: ModelRef;
+  /** sd entries: runtime model dir and the category-relative link id to create under it. */
+  sdDir?: string;
+  modelId?: string;
+}
+
+function loraItem(cfg: ResolvedConfig, entryId: string, loraId: string): PlanItem {
+  const entry = cfg.enabled[entryId];
+  if (!entry || !("loras" in entry)) throw new Error(`"${entryId}" has no adapters`);
+  const lora = entry.loras[loraId];
+  if (!lora) throw new Error(`unknown adapter "${loraId}" on "${entryId}"`);
+  const sdDir = entry.adapter === "sd-recipe" ? (cfg.runtimes[entry.runtime] as SdRuntimeSpec).modelDir : undefined;
+  return { id: entryId, ref: lora.ref, ...(sdDir ? { sdDir, modelId: lora.modelId! } : {}) };
+}
+
+function planItems(cfg: ResolvedConfig, items: PlanItem[]): Requirement[] {
+  const files = new Map<string, Requirement>();
+  const links = new Map<string, string>();
+  for (const { id, ref, sdDir, modelId } of items) {
+    const link = sdDir ? join(sdDir, modelId!) : undefined;
+    for (const file of referenceFiles(ref, cfg.modelsDir, link)) {
+      const old = files.get(file.path);
+      if (old && (old.source !== file.source || old.revision !== file.revision)) {
+        throw new Error(
+          `incompatible requests for ${file.path}: ${old.source}@${old.revision ?? "unpinned"} and ${file.source}@${file.revision ?? "unpinned"}`,
+        );
       }
+      const item = old ?? { ...file, selections: [], links: [] };
+      if (!item.selections.includes(id)) item.selections.push(id);
+      for (const target of file.links) {
+        if (sdDir && !inside(sdDir, target)) throw new Error(`companion link escapes sd root: ${target}`);
+        const prior = links.get(target);
+        if (prior && prior !== file.path) throw new Error(`sd model id collision: ${target}`);
+        links.set(target, file.path);
+        if (!item.links.includes(target)) item.links.push(target);
+      }
+      files.set(file.path, item);
     }
   }
   return [...files.values()];

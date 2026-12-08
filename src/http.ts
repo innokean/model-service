@@ -2,7 +2,7 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import { hostname, networkInterfaces } from "node:os";
 import type { Audio } from "./audio.ts";
 import { SHA, type Blobs } from "./blobs.ts";
-import { advertisedContext } from "./config/loader.ts";
+import { advertisedContext, loraView } from "./config/loader.ts";
 import type { EnabledCli, EnabledHttp, EnabledLlama, EnabledLlamaRouterModel, EnabledSdRecipe, ResolvedConfig } from "./config/types.ts";
 import { apiIndex, openApiSpec } from "./discovery.ts";
 import { openAiError, type Gateway } from "./gateway.ts";
@@ -310,6 +310,7 @@ export function registryView(cfg: ResolvedConfig, unavailable: Map<string, strin
       context: advertisedContext(e),
       slots: e.slots.count,
       persist: e.slots.persist !== "none",
+      loras: loraView(e, unavailable),
       unavailable: why(e.id),
     })),
     /** Models hosted inside llama-router runtimes (e.g. enhancers on an aux GPU); additive next to `profiles`. */
@@ -321,6 +322,7 @@ export function registryView(cfg: ResolvedConfig, unavailable: Map<string, strin
       chat: m.capabilities.chat,
       embeddings: m.capabilities.embeddings === true,
       context: m.ctxSize,
+      loras: loraView(m, unavailable),
       unavailable: why(m.id, `runtime:${m.runtime}`),
     })),
     recipes: sdRecipes.map((r) => ({
@@ -333,6 +335,7 @@ export function registryView(cfg: ResolvedConfig, unavailable: Map<string, strin
       maxPixels: r.limits.maxPixels,
       maxInputImages: r.limits.maxInputImages,
       sample: r.sample,
+      loras: loraView(r, unavailable),
       unavailable: why(r.id, `runtime:${r.runtime}`),
     })),
     cli: cliEntries.map((c) => ({
