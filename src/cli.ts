@@ -28,6 +28,7 @@ async function post(path: string, body: unknown) {
 interface ModelInfo {
   id: string;
   name?: string;
+  capabilities?: string[];
   context_length?: number;
   input_modalities?: ("text" | "image")[];
   thinking?: unknown;
@@ -35,9 +36,11 @@ interface ModelInfo {
 
 async function clients(base: string) {
   const models = (((await (await fetch(`${local}/v1/models`, { headers: { "X-Client-Id": "modelctl" } })).json()) as { data: ModelInfo[] }).data ?? []).filter(
-    (m) => typeof m.context_length === "number",
+    (m) => m.capabilities?.includes("chat"),
   );
   const firstModel = models[0]?.id ?? "qwen3.8-27b";
+  // http passthrough entries do not advertise a context length; assume a modest window for them.
+  const ctx = (m: ModelInfo) => m.context_length ?? 32768;
   const hermes = `# hermes: ~/.hermes/config.yaml
 model:
   default: ${firstModel}
@@ -58,8 +61,8 @@ model:
           name: m.name ?? m.id,
           reasoning: m.thinking !== null && m.thinking !== undefined,
           input: m.input_modalities ?? ["text"],
-          contextWindow: m.context_length!,
-          maxTokens: m.context_length! >= 65536 ? 16384 : 8192,
+          contextWindow: ctx(m),
+          maxTokens: ctx(m) >= 65536 ? 16384 : 8192,
         })),
       },
     },
@@ -77,7 +80,7 @@ model:
             m.id,
             {
               name: m.name ?? m.id,
-              limit: { context: m.context_length!, output: m.context_length! >= 65536 ? 16384 : 8192 },
+              limit: { context: ctx(m), output: ctx(m) >= 65536 ? 16384 : 8192 },
               attachment: (m.input_modalities ?? []).includes("image"),
             },
           ]),

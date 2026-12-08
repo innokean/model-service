@@ -1,5 +1,5 @@
 import { createHash, randomBytes } from "node:crypto";
-import { closeSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, statSync, writeSync } from "node:fs";
+import { closeSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, statSync, utimesSync, writeSync } from "node:fs";
 import { dirname, join } from "node:path";
 
 /**
@@ -32,6 +32,17 @@ export class Blobs {
     }
   }
 
+  /**
+   * Mark an existing blob as recently used (its mtime is what retention GC looks at) so a client
+   * that found it with HEAD or a deduplicated PUT can still reference it from a later task.
+   */
+  touch(sha: string): boolean {
+    if (!this.has(sha)) return false;
+    const now = new Date();
+    utimesSync(this.path(sha), now, now);
+    return true;
+  }
+
   read(sha: string): Buffer {
     return readFileSync(this.path(sha));
   }
@@ -41,7 +52,7 @@ export class Blobs {
     const sha = sha256(bytes);
     if (expected !== undefined && expected !== sha) throw new Error(`content hash is ${sha}, not ${expected}`);
     const path = this.path(sha);
-    if (this.has(sha)) return sha;
+    if (this.touch(sha)) return sha;
     mkdirSync(dirname(path), { recursive: true });
     const tmp = `${path}.${randomBytes(6).toString("hex")}.tmp`;
     const fd = openSync(tmp, "w");

@@ -254,7 +254,7 @@ async function handle(d: HttpDeps, hosts: Set<string>, req: IncomingMessage, res
 async function blobRoute(d: HttpDeps, req: IncomingMessage, res: ServerResponse, sha: string) {
   if (!SHA.test(sha)) throw new RejectedError(400, "a blob is named by its lowercase hex sha256");
   if (req.method === "HEAD" || req.method === "GET") {
-    if (!d.blobs.has(sha)) {
+    if (!d.blobs.touch(sha)) {
       res.writeHead(404);
       return res.end();
     }

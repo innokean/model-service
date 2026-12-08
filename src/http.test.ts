@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -255,12 +255,13 @@ describe("HTTP end-to-end (chat, exclusivity, audio, blobs, sd+cli tasks, upstre
           },
           enable: {
             qwen: { recipe: "t/chat", devices: ["gpu0"], slots: { count: 2, window: "shared", sideReserve: 1024, routing: "tools-on-0", persist: { slot: 0, skipIfClean: true } } },
+            medgemma: { recipe: "t/chat", devices: ["gpu0"], slots: { count: 1 } },
             "demo-sd": { recipe: "t/sd", runtime: "sd-main" },
             lfm3: { recipe: "t/audio", runtime: "audio-cpu", residency: "pinned" },
             upscale: { recipe: "t/cli", devices: ["gpu0"] },
           },
           endpoints: {
-            openai: { chat: { "qwen-chat": "qwen" }, images: { "demo-sd": "demo-sd" }, stt: { lfm3: "lfm3" }, tts: { lfm3: "lfm3" } },
+            openai: { chat: { "qwen-chat": "qwen", "medgemma-chat": "medgemma" }, images: { "demo-sd": "demo-sd" }, stt: { lfm3: "lfm3" }, tts: { lfm3: "lfm3" } },
             upstream: { sd: "sd-main" },
             roles: { judge: "qwen" },
           },
@@ -317,15 +318,20 @@ describe("HTTP end-to-end (chat, exclusivity, audio, blobs, sd+cli tasks, upstre
         assert.equal(oas.openapi, "3.1.0");
         assert.ok(oas.paths["/v1/images/generations"]);
         assert.ok(oas.paths["/api/tasks"]);
+        const chatModelSchema = (oas.paths["/v1/chat/completions"] as { post: { requestBody: { content: Record<string, { schema: { properties: { model: { pattern: string } } } }> } } }).post
+          .requestBody.content["application/json"]!.schema.properties.model;
+        assert.match("qwen-chat:batch", new RegExp(chatModelSchema.pattern));
+        assert.doesNotMatch("qwen-chat:urgent", new RegExp(chatModelSchema.pattern));
 
         const reg = (await (await fetch(`${base}/api/registry`)).json()) as { schemaVersion: number; recipes: { id: string }[] };
         assert.equal(reg.schemaVersion, 2);
         assert.equal(reg.recipes[0]!.id, "demo-sd");
 
         const models = (await (await fetch(`${base}/v1/models`)).json()) as { data: { id: string; capabilities?: string[] }[] };
-        assert.deepEqual(models.data.map((m) => m.id).sort(), ["demo-sd", "lfm3", "qwen-chat"]);
+        assert.deepEqual(models.data.map((m) => m.id).sort(), ["demo-sd", "lfm3", "medgemma-chat", "qwen-chat"]);
         const imgModel = models.data.find((m) => m.id === "demo-sd");
         assert.deepEqual(imgModel?.capabilities, ["image_generation"]);
+        assert.deepEqual(models.data.find((m) => m.id === "qwen-chat")?.capabilities, ["chat"]);
 
         // 2. Chat with tools -> slot 0; side call without tools -> slot 1; streaming rewrites model id
         const rTool = (await (
@@ -346,6 +352,31 @@ describe("HTTP end-to-end (chat, exclusivity, audio, blobs, sd+cli tasks, upstre
           })
         ).json()) as { choices: [{ message: { content: string } }] };
         assert.equal(rSide.choices[0].message.content, "slot=1");
+
+        // 2b. Consult a second llama model on the same GPU and come back: one owner on gpu0 at a time,
+        // and an `:interactive` consult leaves the idle return target on the primary chat model,
+        // while a `chat`-class consult moves it to the consulted model.
+        const gpu0 = () => scheduler.status().devices.find((d) => d.device === "gpu0")!;
+        const ask = async (model: string) => {
+          const r = await fetch(`${base}/v1/chat/completions`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json", "X-Client-Id": "studio", "X-Session-Id": "s1" },
+            body: JSON.stringify({ model, messages: [{ role: "user", content: "q" }] }),
+          });
+          assert.equal(r.status, 200, await r.clone().text());
+          return ((await r.json()) as { model: string }).model;
+        };
+        assert.equal(gpu0().current, "llama:qwen");
+        assert.equal(await ask("medgemma-chat:interactive"), "medgemma-chat");
+        assert.equal(gpu0().current, "llama:medgemma");
+        assert.equal(gpu0().returnTarget, "llama:qwen");
+        assert.equal(await ask("qwen-chat"), "qwen-chat");
+        assert.equal(gpu0().current, "llama:qwen");
+        assert.equal(await ask("medgemma-chat"), "medgemma-chat");
+        assert.equal(gpu0().returnTarget, "llama:medgemma");
+        assert.equal(await ask("qwen-chat"), "qwen-chat");
+        assert.equal(gpu0().current, "llama:qwen");
+        assert.equal(gpu0().returnTarget, "llama:qwen");
 
         // 3. Exclusivity: hermes gets 503 resource_busy while studio owns the service
         const conflict = await fetch(`${base}/v1/chat/completions`, {
@@ -480,6 +511,21 @@ describe("HTTP end-to-end (chat, exclusivity, audio, blobs, sd+cli tasks, upstre
           body: new Uint8Array(sample),
         });
         assert.equal(put.status, 201);
+
+        // A blob a client just found (HEAD) or re-uploaded (deduplicated PUT) is kept by retention GC,
+        // because the client may reference it from a task it submits next.
+        const old = new Date(Date.now() - 30 * 86_400_000);
+        utimesSync(blobs.path(sha), old, old);
+        assert.equal((await fetch(`${base}/api/blobs/${sha}`, { method: "HEAD", headers: { "X-Client-Id": "studio" } })).status, 200);
+        tasks.gc();
+        assert.equal(blobs.has(sha), true, "HEAD must refresh the blob for GC");
+        utimesSync(blobs.path(sha), old, old);
+        blobs.put(sample);
+        tasks.gc();
+        assert.equal(blobs.has(sha), true, "deduplicated PUT must refresh the blob for GC");
+        utimesSync(blobs.path(sha), old, old);
+        tasks.gc();
+        assert.equal(blobs.has(sha), false, "an untouched, unreferenced old blob is collected");
 
         const rel = await fetch(`${base}/api/client/release`, { method: "POST", headers: { "X-Client-Id": "studio" } });
         assert.equal(((await rel.json()) as { released: boolean }).released, true);

@@ -3,6 +3,7 @@ import { join } from "node:path";
 import { describe, it } from "node:test";
 import {
   advertisedContext,
+  canServeChat,
   checkAvailability,
   ConfigError,
   cpuOverlaps,
@@ -190,6 +191,46 @@ describe("v2 config loader", () => {
     const badContainer = baseHost() as Record<string, unknown>;
     badContainer.isolation = { mode: "container" };
     assert.throws(() => parseHostConfig(badContainer, "bad.json", { rootDir: repoRoot }), /isolation\.container/);
+  });
+
+  it("validates chat and embeddings endpoints and roles with one chat-capability predicate", () => {
+    const withAux = () => {
+      const h = baseHost() as Record<string, unknown>;
+      (h.devices as Record<string, unknown>).gpu1 = { kind: "gpu", uuid: "1", reserveMiB: 512, home: "aux-gpu1" };
+      (h.runtimes as Record<string, unknown>)["aux-gpu1"] = { adapter: "llama-router", binary: "llama", devices: ["gpu1"] };
+      (h.enable as Record<string, unknown>)["pe-router"] = { recipe: "pe/qwen-vl-8b", runtime: "aux-gpu1", residency: "swap" };
+      (h.enable as Record<string, unknown>)["pe-solo"] = { recipe: "pe/qwen-vl-8b", devices: ["gpu1"] };
+      (h.enable as Record<string, unknown>).whisper = { recipe: "http/whisper-server.example", devices: ["cpu"] };
+      return h;
+    };
+    const parse = (h: Record<string, unknown>) => parseHostConfig(h, "roles.json", { rootDir: repoRoot });
+    const roles = (h: Record<string, unknown>, roles: Record<string, string>) => {
+      (h.endpoints as Record<string, unknown>).roles = roles;
+      return h;
+    };
+    const openai = (h: Record<string, unknown>, extra: Record<string, unknown>) => {
+      const ep = h.endpoints as Record<string, Record<string, unknown>>;
+      ep.openai = { ...ep.openai, ...extra };
+      return h;
+    };
+
+    // Roles accept any chat-capable entry: a chat-capable router model and a 1-slot standalone llama.
+    assert.ok(canServeChat(parse(roles(withAux(), { enhance: "pe-router", judge: "pe-solo" })).enabled["pe-router"]));
+    // Roles reject entries that cannot serve chat.
+    assert.throws(() => parse(roles(withAux(), { enhance: "qwen-image-21" })), /endpoints\.roles\.enhance.*chat-capable/);
+    assert.throws(() => parse(roles(withAux(), { enhance: "lfm3" })), /endpoints\.roles\.enhance.*chat-capable/);
+    assert.throws(() => parse(roles(withAux(), { enhance: "whisper" })), /endpoints\.roles\.enhance.*chat-capable/);
+    assert.throws(() => parse(roles(withAux(), { enhance: "nope" })), /endpoints\.roles\.enhance.*chat-capable/);
+
+    // endpoints.openai.chat applies the same rule: a chat:false router model is refused.
+    assert.throws(() => parse(openai(withAux(), { chat: { "qwen3.8-27b": "qwen3.8", audio: "lfm3" } })), /endpoints\.openai\.chat\.audio/);
+    assert.throws(() => parse(openai(withAux(), { chat: { stt: "whisper" } })), /endpoints\.openai\.chat\.stt/);
+    parse(openai(withAux(), { chat: { "qwen3.8-27b": "qwen3.8", pe: "pe-router" } }));
+
+    // endpoints.openai.embeddings requires the protocol on http entries.
+    assert.throws(() => parse(openai(withAux(), { embeddings: { stt: "whisper" } })), /endpoints\.openai\.embeddings\.stt/);
+    assert.throws(() => parse(openai(withAux(), { embeddings: { img: "qwen-image-21" } })), /endpoints\.openai\.embeddings\.img/);
+    parse(openai(withAux(), { embeddings: { embed: "pe-solo" } }));
   });
 
   it("checkAvailability marks only missing entries unavailable and keeps slotFingerprint sensitive to args", () => {

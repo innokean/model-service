@@ -826,18 +826,13 @@ export function parseHostConfig(raw: unknown, cfgPath: string, options: LoadOpti
   };
 
   for (const [modelId, target] of Object.entries(endpoints.openai.chat)) {
-    const e = enabled[target];
-    if (!e || (e.adapter !== "llama" && e.adapter !== "llama-router-model" && e.adapter !== "http")) {
-      throw new ConfigError(`endpoints.openai.chat.${modelId}: "${target}" cannot serve chat`);
-    }
-    if (e.adapter === "http" && !e.protocols.includes("openai-chat")) {
-      throw new ConfigError(`endpoints.openai.chat.${modelId}: http entry "${target}" does not declare protocol "openai-chat"`);
+    if (!canServeChat(enabled[target])) {
+      throw new ConfigError(`endpoints.openai.chat.${modelId}: "${target}" is not an enabled chat-capable entry`);
     }
   }
   for (const [modelId, target] of Object.entries(endpoints.openai.embeddings)) {
-    const e = enabled[target];
-    if (!e || (e.adapter !== "llama" && e.adapter !== "llama-router-model" && e.adapter !== "http")) {
-      throw new ConfigError(`endpoints.openai.embeddings.${modelId}: "${target}" cannot serve embeddings`);
+    if (!canServeEmbeddings(enabled[target])) {
+      throw new ConfigError(`endpoints.openai.embeddings.${modelId}: "${target}" is not an enabled embeddings-capable entry`);
     }
   }
   for (const [modelId, target] of Object.entries(endpoints.openai.stt)) {
@@ -867,9 +862,9 @@ export function parseHostConfig(raw: unknown, cfgPath: string, options: LoadOpti
     }
   }
   for (const [role, target] of Object.entries(endpoints.roles)) {
-    const e = enabled[target];
-    if (!e || e.adapter !== "llama") throw new ConfigError(`endpoints.roles.${role}: "${target}" must be an enabled llama entry`);
-    if (e.slots.count < 2) throw new ConfigError(`endpoints.roles.${role}: "${target}" has ${e.slots.count} slot; side roles require slots.count >= 2`);
+    if (!canServeChat(enabled[target])) {
+      throw new ConfigError(`endpoints.roles.${role}: "${target}" is not an enabled chat-capable entry`);
+    }
   }
 
   return {
@@ -908,6 +903,29 @@ function validatePlaceholders(args: string[], fileKeys: Set<string>, inputKeys: 
 export function loadConfig(cfgPath: string, options: LoadOptions = {}): ResolvedConfig {
   const raw = JSON.parse(readFileSync(cfgPath, "utf8")) as unknown;
   return parseHostConfig(raw, cfgPath, options);
+}
+
+/**
+ * Whether an enabled entry can answer `/v1/chat/completions`. The single predicate behind
+ * `endpoints.openai.chat`, `endpoints.roles`, and client-facing model lists.
+ */
+export function canServeChat(e: EnabledEntry | undefined): e is EnabledLlama | EnabledLlamaRouterModel | EnabledHttp {
+  if (!e) return false;
+  if (e.adapter === "llama") return true;
+  if (e.adapter === "llama-router-model") return e.capabilities.chat;
+  if (e.adapter === "http") return e.protocols.includes("openai-chat");
+  return false;
+}
+
+/**
+ * Whether an enabled entry can answer `/v1/embeddings`. llama and router entries are accepted as
+ * before (the operator must still start them with `--embeddings`); http entries must declare the protocol.
+ */
+export function canServeEmbeddings(e: EnabledEntry | undefined): e is EnabledLlama | EnabledLlamaRouterModel | EnabledHttp {
+  if (!e) return false;
+  if (e.adapter === "llama" || e.adapter === "llama-router-model") return true;
+  if (e.adapter === "http") return e.protocols.includes("openai-embeddings");
+  return false;
 }
 
 /** Advertised context window for a llama entry (subtracts sideReserve when shared across multiple slots). */

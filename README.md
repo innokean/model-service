@@ -122,7 +122,7 @@ Explore the live server at any time without reading source code:
 - `GET /` or `GET /api`: compact JSON index of routes, capabilities, enabled models/recipes, and `X-Client-Id` exclusivity metadata.
 - `GET /openapi.json`: OpenAPI 3.1 schema populated with the active config's models and recipes.
 - `GET /api/registry` and `GET /api/status`: detailed device/runtime/recipe metadata and live scheduler state.
-- OpenAI-compatible endpoints: `GET /v1/models`, `POST /v1/chat/completions`, `POST /v1/embeddings`, `POST /v1/images/generations`, `POST /v1/audio/transcriptions`, `POST /v1/audio/speech`.
+- OpenAI-compatible endpoints: `GET /v1/models`, `POST /v1/chat/completions`, `POST /v1/embeddings`, `POST /v1/images/generations`, `POST /v1/audio/transcriptions`, `POST /v1/audio/speech`. Chat and embeddings calls take a priority class via `X-Priority` or a `model` suffix (`<id>:chat|interactive|batch`); `:interactive` consults another model without changing the model the GPU returns to when idle.
 - Durable async tasks & blobs: `POST /api/tasks` (image generate/edit and CLI recipes; requires `X-Client-Id`), `GET /api/tasks/{id}/wait`, `PUT`/`GET /api/blobs/{sha256}`, plus scheduled `/upstream/<name>/*` passthrough.
 
 ### Agent harnesses (OpenCode, Hermes, etc.)
@@ -135,7 +135,7 @@ Give agent clients [AGENTS.client.md](AGENTS.client.md) so they discover the API
 npm run models -- list             # list enabled recipes and available templates
 npm run models -- check            # offline read-only check of canonical files and hard links
 npm run models -- install [id...]  # download missing files for all or selected enabled recipes
-npm run ctl -- status              # inspect running daemon (or: start / stop / pin / unpin / tasks)
+npm run modelctl -- status         # inspect running daemon (or: registry / drain / resume / release / shutdown / clients)
 npm test                           # CPU / fake-engine test suite
 npm run typecheck                  # TypeScript strict check
 ```

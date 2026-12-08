@@ -62,9 +62,13 @@ describe("parseImageGenerationRequest", () => {
       () => parseImageGenerationRequest({ prompt: "   " }, cfg, none),
       (e: { status?: number }) => e.status === 400,
     );
+    const sdEntry = cfg.enabled["qwen-image-21"];
+    if (!sdEntry || sdEntry.adapter !== "sd-recipe") throw new Error("qwen-image-21 must be an enabled sd-recipe");
+    const maxPixels = sdEntry.limits.maxPixels;
+    const oversideSide = Math.ceil(Math.sqrt(maxPixels)) + 1;
     assert.throws(
-      () => parseImageGenerationRequest({ prompt: "hi", size: "1536x1024" }, cfg, none),
-      (e: { status?: number; message?: string }) => e.status === 400 && /1048576/.test(e.message ?? ""),
+      () => parseImageGenerationRequest({ prompt: "hi", size: `${oversideSide}x${oversideSide}` }, cfg, none),
+      (e: { status?: number; message?: string }) => e.status === 400 && new RegExp(`limit of ${maxPixels} pixels`).test(e.message ?? ""),
     );
     assert.throws(
       () => parseImageGenerationRequest({ prompt: "hi", size: "32x32" }, cfg, none),

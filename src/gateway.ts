@@ -28,6 +28,89 @@ export async function writeDrained(res: ServerResponse, chunk: Uint8Array | stri
   });
 }
 
+/** Scheduler grouping for router models that are swapped in and out of a shared runtime. */
+function swapGroup(entry: EnabledLlama | EnabledLlamaRouterModel | EnabledHttp): { groupKey?: string } {
+  return entry.adapter === "llama-router-model" && entry.residency === "swap" ? { groupKey: entry.id } : {};
+}
+
+/**
+ * Rebuilds a non-streaming chat completion from llama-server's OpenAI stream chunks, so the gateway
+ * can stream upstream (and watch for stalls) while the client asked for one JSON answer.
+ */
+export class ChatAggregate {
+  error: Json | undefined;
+  timings: Json | undefined;
+  private head: Json | undefined;
+  private usage: Json | undefined;
+  private readonly choices = new Map<number, { message: Json; finishReason: string | null; toolCalls: Map<number, Json> }>();
+
+  add(line: string): void {
+    if (!line.startsWith("data: ") || line === "data: [DONE]") return;
+    let chunk: Json;
+    try {
+      chunk = JSON.parse(line.slice(6)) as Json;
+    } catch {
+      return;
+    }
+    if (chunk.error) {
+      this.error = chunk;
+      return;
+    }
+    this.head ??= { id: chunk.id, created: chunk.created, system_fingerprint: chunk.system_fingerprint };
+    if (chunk.usage && typeof chunk.usage === "object") this.usage = chunk.usage as Json;
+    if (chunk.timings && typeof chunk.timings === "object") this.timings = chunk.timings as Json;
+    for (const c of (chunk.choices as Json[] | undefined) ?? []) {
+      const idx = typeof c.index === "number" ? c.index : 0;
+      let ch = this.choices.get(idx);
+      if (!ch) {
+        ch = { message: { role: "assistant", content: "" }, finishReason: null, toolCalls: new Map() };
+        this.choices.set(idx, ch);
+      }
+      const d = (c.delta as Json | undefined) ?? {};
+      if (typeof d.role === "string") ch.message.role = d.role;
+      if (typeof d.content === "string") ch.message.content = (ch.message.content as string) + d.content;
+      if (typeof d.reasoning_content === "string") {
+        ch.message.reasoning_content = ((ch.message.reasoning_content as string | undefined) ?? "") + d.reasoning_content;
+      }
+      for (const tc of (d.tool_calls as Json[] | undefined) ?? []) {
+        const ti = typeof tc.index === "number" ? tc.index : ch.toolCalls.size;
+        let cur = ch.toolCalls.get(ti);
+        if (!cur) {
+          cur = { type: "function", function: { name: "", arguments: "" } };
+          ch.toolCalls.set(ti, cur);
+        }
+        if (typeof tc.id === "string") cur.id = tc.id;
+        if (typeof tc.type === "string") cur.type = tc.type;
+        const f = tc.function as Json | undefined;
+        const cf = cur.function as Json;
+        if (typeof f?.name === "string") cf.name = (cf.name as string) + f.name;
+        if (typeof f?.arguments === "string") cf.arguments = (cf.arguments as string) + f.arguments;
+      }
+      if (typeof c.finish_reason === "string") ch.finishReason = c.finish_reason;
+    }
+  }
+
+  finishReason(): string | null {
+    return this.choices.get(0)?.finishReason ?? null;
+  }
+
+  toJson(model: string): Json {
+    const byIndex = <T>(m: Map<number, T>) => [...m].sort((a, b) => a[0] - b[0]);
+    return {
+      ...this.head,
+      object: "chat.completion",
+      model,
+      choices: byIndex(this.choices).map(([index, ch]) => ({
+        index,
+        message: { ...ch.message, ...(ch.toolCalls.size ? { tool_calls: byIndex(ch.toolCalls).map(([, t]) => t) } : {}) },
+        finish_reason: ch.finishReason,
+      })),
+      ...(this.usage ? { usage: this.usage } : {}),
+      ...(this.timings ? { timings: this.timings } : {}),
+    };
+  }
+}
+
 /** Slot 0 ownership per llama entry with routing="tools-on-0". */
 class SlotBook {
   owner: string | null = null;
@@ -111,12 +194,14 @@ export class Gateway {
     for (const [publicId, entryId] of Object.entries(this.cfg.endpoints.openai.chat)) {
       const e = this.cfg.enabled[entryId]!;
       const why = this.unavailable.get(e.id);
+      const capabilities = ["chat", ...(this.cfg.endpoints.openai.embeddings[publicId] ? ["embeddings"] : [])];
       if (e.adapter === "llama") {
         data.push({
           id: publicId,
           object: "model",
           created: 0,
           owned_by: "model-service",
+          capabilities,
           name: e.name,
           context_length: advertisedContext(e),
           input_modalities: e.input,
@@ -131,6 +216,7 @@ export class Gateway {
           object: "model",
           created: 0,
           owned_by: "model-service",
+          capabilities,
           name: publicId,
           context_length: e.ctxSize,
           input_modalities: e.mmproj ? ["text", "image"] : ["text"],
@@ -145,6 +231,7 @@ export class Gateway {
           object: "model",
           created: 0,
           owned_by: "model-service",
+          capabilities,
           name: publicId,
           available: !why,
           ...(why ? { reason: why } : {}),
@@ -230,7 +317,7 @@ export class Gateway {
     const stream = body.stream === true;
     let handle;
     try {
-      handle = this.scheduler.enqueue({ key: engineKey, cls, lane, client, label: `chat ${publicId} slot ${lane}` });
+      handle = this.scheduler.enqueue({ key: engineKey, cls, lane, client, label: `chat ${publicId} slot ${lane}`, ...swapGroup(entry) });
     } catch (e) {
       const r = e as RejectedError;
       const extra: Json = {
@@ -302,6 +389,11 @@ export class Gateway {
     } else {
       payload = { ...body };
     }
+    // llama-server sends nothing until a non-streaming answer is complete, so the stall watchdog
+    // only works on a token stream: ask llama/router engines to stream and rebuild the JSON answer
+    // for non-streaming clients. Plain http entries are passed through untouched.
+    const aggregate = !stream && entry.adapter !== "http" ? new ChatAggregate() : null;
+    if (aggregate) payload = { ...payload, stream: true, stream_options: { ...(payload.stream_options as Json | undefined), include_usage: true } };
 
     let hung: string | undefined;
     const trip = (why: string) => {
@@ -312,7 +404,7 @@ export class Gateway {
     let stall: NodeJS.Timeout | undefined;
     const alive = () => {
       clearTimeout(stall);
-      if (stream) stall = setTimeout(() => trip(`nothing from engine for ${this.cfg.policy.timeouts.chatStallMs} ms`), this.cfg.policy.timeouts.chatStallMs);
+      if (stream || aggregate) stall = setTimeout(() => trip(`nothing from engine for ${this.cfg.policy.timeouts.chatStallMs} ms`), this.cfg.policy.timeouts.chatStallMs);
     };
     alive();
 
@@ -343,7 +435,7 @@ export class Gateway {
         res.write(`data: ${JSON.stringify(json)}\n\n`);
         return void res.end();
       }
-      if (!stream) {
+      if (!stream && !aggregate) {
         const json = (await upstream.json()) as Json;
         json.model = publicId;
         finishReason = ((json.choices as Json[] | undefined)?.[0]?.finish_reason as string | undefined) ?? null;
@@ -352,10 +444,16 @@ export class Gateway {
         finished = true;
         return send(200, json);
       }
-      startSse();
+      if (!aggregate) startSse();
       const reader = upstream.body!.getReader();
       const decoder = new TextDecoder();
       let buf = "";
+      const forward = async (line: string) => {
+        if (aggregate) return aggregate.add(line);
+        if (!(await writeDrained(res, this.rewriteLine(line, publicId, (r) => (finishReason = r), (t) => (timings = t)) + "\n", this.cfg.policy.timeouts.chatStallMs))) {
+          throw new Error("the client stopped reading");
+        }
+      };
       for (;;) {
         const { done, value } = await reader.read();
         if (done) break;
@@ -365,15 +463,23 @@ export class Gateway {
         while ((nl = buf.indexOf("\n")) >= 0) {
           const line = buf.slice(0, nl);
           buf = buf.slice(nl + 1);
-          if (!(await writeDrained(res, this.rewriteLine(line, publicId, (r) => (finishReason = r), (t) => (timings = t)) + "\n", this.cfg.policy.timeouts.chatStallMs))) {
-            throw new Error("the client stopped reading");
-          }
+          await forward(line);
         }
       }
-      if (buf) res.write(this.rewriteLine(buf, publicId, (r) => (finishReason = r), (t) => (timings = t)));
+      if (buf) await forward(buf);
+      if (aggregate) {
+        finishReason = aggregate.finishReason();
+        timings = aggregate.timings;
+      }
       lease.release({ chat: cls === "chat" ? { toolCalls: finishReason === "tool_calls" } : undefined });
       finished = true;
-      res.end();
+      if (!aggregate) return void res.end();
+      if (aggregate.error) {
+        const err = aggregate.error.error as Json | undefined;
+        const status = typeof err?.code === "number" ? err.code : 500;
+        return send(status, aggregate.error);
+      }
+      send(200, aggregate.toJson(publicId));
     } catch (e) {
       const modelOpt = entry.adapter === "llama-router-model" ? { model: entry.id } : {};
       lease.release(hung ? { failed: true, hung, ...modelOpt } : { failed: true });
@@ -411,8 +517,31 @@ export class Gateway {
     const engineKey =
       entry.adapter === "llama" ? `llama:${entry.id}` : entry.adapter === "llama-router-model" ? `runtime:${entry.runtime}` : `http:${entry.id}`;
     const lane = entry.adapter === "llama-router-model" ? routerLane(entry) : "0";
-    const handle = this.scheduler.enqueue({ key: engineKey, cls: cls === "chat" ? "interactive" : cls, lane, client, label: `embed ${publicId}` });
-    const lease = await handle.granted;
+    const handle = this.scheduler.enqueue({
+      key: engineKey,
+      cls: cls === "chat" ? "interactive" : cls,
+      lane,
+      client,
+      label: `embed ${publicId}`,
+      ...swapGroup(entry),
+    });
+    const ac = new AbortController();
+    const onClose = () => {
+      handle.cancel("client closed the request");
+      ac.abort(new Error("client closed the request"));
+    };
+    res.on("close", onClose);
+    let lease: Lease;
+    try {
+      lease = await handle.granted;
+    } catch (e) {
+      res.off("close", onClose);
+      throw e;
+    }
+    if (res.destroyed) {
+      res.off("close", onClose);
+      return lease.release();
+    }
     const inst = lease.instance!;
     try {
       if (entry.adapter === "llama-router-model") await clientForRouter(this.cfg, inst).ensure(entry.id);
@@ -420,7 +549,7 @@ export class Gateway {
         method: "POST",
         headers: { ...inst.headers, "Content-Type": "application/json" },
         body: JSON.stringify({ ...body, ...(entry.adapter === "llama-router-model" ? { model: entry.id } : {}) }),
-        signal: AbortSignal.timeout(120_000),
+        signal: AbortSignal.any([ac.signal, AbortSignal.timeout(120_000)]),
       });
       const text = await up.text();
       lease.release();
@@ -429,6 +558,8 @@ export class Gateway {
     } catch (e) {
       lease.release({ failed: true });
       throw e;
+    } finally {
+      res.off("close", onClose);
     }
   }
 

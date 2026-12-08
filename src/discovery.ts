@@ -123,6 +123,12 @@ export function openApiSpec(cfg: ResolvedConfig, _unavailable: Map<string, strin
     .map((e) => e.id);
 
   const stringEnum = (vals: string[]) => (vals.length ? { type: "string", enum: vals } : { type: "string" });
+  /** A public model id, optionally suffixed with a priority class (`<id>:chat|interactive|batch`). */
+  const modelWithPriority = (vals: string[]) => ({
+    type: "string",
+    description: `One of ${vals.join(", ") || "the bound models"}; append :chat, :interactive or :batch to set the priority class (or send X-Priority)`,
+    ...(vals.length ? { pattern: `^(${vals.map((v) => v.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|")})(:(chat|interactive|batch))?$` } : {}),
+  });
 
   return {
     openapi: "3.1.0",
@@ -159,7 +165,7 @@ export function openApiSpec(cfg: ResolvedConfig, _unavailable: Map<string, strin
                   type: "object",
                   required: ["messages"],
                   properties: {
-                    model: stringEnum(chatModels),
+                    model: modelWithPriority(chatModels),
                     messages: { type: "array", items: { type: "object" } },
                     stream: { type: "boolean" },
                     tools: { type: "array", items: { type: "object" } },
@@ -176,7 +182,11 @@ export function openApiSpec(cfg: ResolvedConfig, _unavailable: Map<string, strin
           summary: "OpenAI embeddings",
           requestBody: {
             required: true,
-            content: { "application/json": { schema: { type: "object", required: ["input"], properties: { model: { type: "string" }, input: {} } } } },
+            content: {
+              "application/json": {
+                schema: { type: "object", required: ["input"], properties: { model: modelWithPriority(Object.keys(cfg.endpoints.openai.embeddings)), input: {} } },
+              },
+            },
           },
           responses: { "200": { description: "Embeddings JSON" } },
         },
