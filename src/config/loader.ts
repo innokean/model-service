@@ -971,6 +971,7 @@ export function parseHostConfig(
         "reserveMiB",
         "home",
         "fallback",
+        "idleUnloadMs",
         "cpus",
         "memoryHighMiB",
         "memoryMaxMiB",
@@ -1016,9 +1017,15 @@ export function parseHostConfig(
       ...(optInt(o, "memoryMaxMiB", at, 1) !== undefined
         ? { memoryMaxMiB: optInt(o, "memoryMaxMiB", at, 1) }
         : {}),
+      idleUnloadMs: int(o, "idleUnloadMs", at, 0, 0),
       freedMs: int(o, "freedMs", at, 10_000, 100),
       freeMs: int(o, "freeMs", at, 5000, 0),
     };
+    const d = devices[id]!;
+    if (d.idleUnloadMs > 0 && (d.home || d.fallback))
+      throw new ConfigError(
+        `${at}.idleUnloadMs: cannot be combined with home/fallback; an empty device would reload its home immediately`,
+      );
   }
 
   const policy = parsePolicy(r.policy);

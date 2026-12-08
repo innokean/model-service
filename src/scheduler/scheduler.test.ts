@@ -560,4 +560,44 @@ describe("Scheduler runtime (multi-device, exclusivity, CLI, prewarm, watchdogs)
 
     await sched.shutdown();
   });
+
+  it("starts nothing on a device without a home and unloads it after idleUnloadMs", async () => {
+    const cfg = makeConfig("single-client", (raw) => {
+      delete raw.devices.gpu0.home;
+      raw.devices.gpu0.idleUnloadMs = 150;
+    });
+    const engines = new FakeEngines(cfg);
+    const sched = new Scheduler(cfg, engines, noopLog);
+    sched.start();
+    await new Promise((r) => setTimeout(r, 20));
+    assert.ok(!engines.events.some((e) => e.startsWith("start:llama:")), "gpu0 must stay empty at boot");
+
+    // First chat loads qwen3.8 on demand and records it as lastChat.
+    const h = sched.enqueue({ key: "llama:qwen3.8", cls: "chat", lane: "0", client: "opencode" });
+    const l = await h.granted;
+    l.instance!.dirtySlots!.add(0);
+    l.release({ chat: { toolCalls: false } });
+    const gpu0 = () => sched.status().devices.find((d) => d.device === "gpu0")!;
+    assert.equal(gpu0().lastChat?.key, "llama:qwen3.8");
+
+    // Still resident well inside the idle window, then unloaded (saving its slot) and forgotten.
+    await new Promise((r) => setTimeout(r, 60));
+    assert.equal(gpu0().current, "llama:qwen3.8");
+    await new Promise((r) => setTimeout(r, 200));
+    assert.equal(gpu0().current, null);
+    assert.equal(gpu0().lastChat, null);
+    assert.ok(engines.events.includes("save:llama:qwen3.8"));
+    assert.equal(engines.running.has("llama:qwen3.8"), false);
+
+    // The device stays empty until the next request, which reloads on demand.
+    await new Promise((r) => setTimeout(r, 100));
+    assert.equal(gpu0().current, null);
+    const h2 = sched.enqueue({ key: "llama:qwen3.8", cls: "chat", lane: "0", client: "opencode" });
+    const l2 = await h2.granted;
+    assert.equal(l2.instance!.key, "llama:qwen3.8");
+    assert.equal(engines.events.filter((e) => e === "start:llama:qwen3.8").length, 2);
+    l2.release({ chat: { toolCalls: false } });
+
+    await sched.shutdown();
+  });
 });

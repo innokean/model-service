@@ -22,6 +22,7 @@ const gpu0: DeviceSpec = {
   kind: "gpu",
   uuid: "GPU-aaaa",
   reserveMiB: 512,
+  idleUnloadMs: 0,
   freedMs: 10000,
   freeMs: 5000,
 };
@@ -30,6 +31,7 @@ const gpu1: DeviceSpec = {
   kind: "gpu",
   uuid: "GPU-bbbb",
   reserveMiB: 512,
+  idleUnloadMs: 0,
   freedMs: 10000,
   freeMs: 5000,
 };
@@ -38,6 +40,7 @@ const cpu: DeviceSpec = {
   kind: "cpu",
   uuid: "",
   reserveMiB: 8192,
+  idleUnloadMs: 0,
   cpus: "12-19",
   memoryHighMiB: 24576,
   freedMs: 10000,

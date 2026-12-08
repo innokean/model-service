@@ -425,6 +425,7 @@ export class Scheduler {
         prewarm: d.prewarm,
         idleSince: d.idleSince,
         holdSince: d.holdSince,
+        idleUnloadMs: d.slot.spec.idleUnloadMs,
       };
     }
     return { devices, tasks };
@@ -488,6 +489,8 @@ export class Scheduler {
           ran = true;
         } else if (a.do === "switch") {
           this.executeSwitch(a.key, a.devices, a.reason);
+        } else if (a.do === "unload") {
+          this.executeUnload(a.key, a.devices, a.reason);
         } else if (a.do === "wait") {
           for (const id of a.devices) {
             const d = this.devs.get(id)!;
@@ -513,7 +516,8 @@ export class Scheduler {
   }
 
   private noteAction(a: Action) {
-    const s = a.do === "run" ? `run ${a.ids.length}` : a.do === "switch" ? `switch ${a.key}: ${a.reason}` : `wait: ${a.reason}`;
+    const s =
+      a.do === "run" ? `run ${a.ids.length}` : a.do === "switch" ? `switch ${a.key}: ${a.reason}` : a.do === "unload" ? `unload ${a.key}: ${a.reason}` : `wait: ${a.reason}`;
     for (const id of a.devices) {
       const d = this.devs.get(id)!;
       if (d.lastDecision === s) continue;
@@ -552,6 +556,35 @@ export class Scheduler {
             }
           }
         }
+        this.pump();
+      },
+    );
+  }
+
+  /** Idle unload: forget lastChat (so the empty device is not reloaded at once) and stop the engine. */
+  private executeUnload(key: string, devices: string[], reason: string) {
+    const first = this.devs.get(devices[0]!);
+    if (!first || first.slot.currentKey !== key || first.slot.transitioning) return;
+    for (const id of devices) {
+      const d = this.devs.get(id)!;
+      d.holdSince = null;
+      d.lastChat = null;
+      if (d.eager?.key === key) d.eager = null;
+      this.clearTimer(`wait:${id}`);
+    }
+    this.log("scheduler.unload", { devices, key, reason });
+    void this.pool.stopDevice(first.slot.id, true).then(
+      () => {
+        const now = this.now();
+        for (const id of devices) {
+          const d = this.devs.get(id)!;
+          d.idleSince = now;
+          d.currentGroup = null;
+        }
+        this.pump();
+      },
+      (e: unknown) => {
+        this.log("scheduler.unload_failed", { devices, key, error: String(e) });
         this.pump();
       },
     );

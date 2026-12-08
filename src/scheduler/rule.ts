@@ -55,6 +55,8 @@ export interface DeviceView {
   prewarm: { key: string; devices: string[]; cls: Cls; setAt: number } | null;
   idleSince: number;
   holdSince: number | null;
+  /** Stop the resident engine after this long idle (0 = never). */
+  idleUnloadMs: number;
 }
 
 export interface ClusterView {
@@ -65,6 +67,7 @@ export interface ClusterView {
 export type Action =
   | { do: "run"; key: string; devices: string[]; ids: string[]; groupKey?: string }
   | { do: "switch"; key: string; devices: string[]; reason: string }
+  | { do: "unload"; key: string; devices: string[]; reason: string }
   | { do: "wait"; devices: string[]; until: number | null; reason: string };
 
 const byPriority = (a: TaskView, b: TaskView) => CLASS_RANK[a.cls] - CLASS_RANK[b.cls] || a.enqueuedAt - b.enqueuedAt;
@@ -96,6 +99,21 @@ function anyRunning(view: ClusterView, devices: string[]): boolean {
 
 function touchesAny(devices: string[], claimed: Set<string>): boolean {
   return devices.some((d) => claimed.has(d));
+}
+
+/**
+ * Idle-unload deadline for the engine resident on `dv`: every device it spans must opt in with
+ * `idleUnloadMs`, be unclaimed, available, and idle; the deadline is the latest device's.
+ */
+function idleUnload(view: ClusterView, dv: DeviceView, claimed: Set<string>): { devices: string[]; until: number } | null {
+  if (dv.current === null || dv.idleUnloadMs <= 0) return null;
+  const devices = Object.values(view.devices).filter((d) => d.current === dv.current);
+  let until = 0;
+  for (const d of devices) {
+    if (d.idleUnloadMs <= 0 || !d.available || d.transitioning || d.running > 0 || claimed.has(d.id)) return null;
+    until = Math.max(until, d.idleSince + d.idleUnloadMs);
+  }
+  return { devices: devices.map((d) => d.id), until };
 }
 
 function claimAll(devices: string[], claimed: Set<string>) {
@@ -287,7 +305,9 @@ export function decideCluster(view: ClusterView, now: number, k: SchedulerPolicy
     }
   }
 
-  // Rule 6: Idle return to lastChat / home / fallback on unclaimed devices.
+  // Rule 6: Idle return to lastChat / home / fallback on unclaimed devices, or idle unload
+  // (per-device `idleUnloadMs`): once every device of the resident engine has been idle that long,
+  // stop it and leave the devices empty until the next request.
   for (const dv of Object.values(view.devices)) {
     if (!dv.available || dv.transitioning || claimed.has(dv.id)) continue;
     if (dv.running > 0) {
@@ -295,9 +315,26 @@ export function decideCluster(view: ClusterView, now: number, k: SchedulerPolicy
       claimed.add(dv.id);
       continue;
     }
+    const unload = idleUnload(view, dv, claimed);
+    if (unload && now >= unload.until) {
+      claimAll(unload.devices, claimed);
+      actions.push({ do: "unload", key: dv.current!, devices: unload.devices, reason: "idle unload" });
+      continue;
+    }
     const ret = dv.returnTarget;
-    if (!ret || ret.key === dv.current || touchesAny(ret.devices, claimed) || !allAvailable(view, ret.devices)) continue;
-    if (ret.devices.some((d) => (view.devices[d]?.running ?? 0) > 0 || view.devices[d]?.transitioning)) continue;
+    const returnable =
+      ret !== null &&
+      ret.key !== dv.current &&
+      !touchesAny(ret.devices, claimed) &&
+      allAvailable(view, ret.devices) &&
+      !ret.devices.some((d) => (view.devices[d]?.running ?? 0) > 0 || view.devices[d]?.transitioning);
+    if (!returnable) {
+      if (unload) {
+        claimAll(unload.devices, claimed);
+        actions.push({ do: "wait", devices: unload.devices, until: unload.until, reason: "idle" });
+      }
+      continue;
+    }
     if (ret.devices.every((d) => view.devices[d]!.current === null)) {
       emitSwitch(ret.key, ret.devices, "empty device");
     } else {
@@ -306,7 +343,7 @@ export function decideCluster(view: ClusterView, now: number, k: SchedulerPolicy
         emitSwitch(ret.key, ret.devices, "idle return");
       } else {
         claimAll(ret.devices, claimed);
-        actions.push({ do: "wait", devices: ret.devices, until, reason: "idle" });
+        actions.push({ do: "wait", devices: ret.devices, until: unload ? Math.min(until, unload.until) : until, reason: "idle" });
       }
     }
   }

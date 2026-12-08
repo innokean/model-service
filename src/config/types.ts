@@ -56,6 +56,11 @@ export interface DeviceSpec {
   home?: string;
   /** Fallback enabled entry or runtime when home fails to start. */
   fallback?: string;
+  /**
+   * Stop the resident engine (and forget lastChat) after this long with no running or waiting
+   * work, leaving the device empty until the next request. 0 = never. Requires no home/fallback.
+   */
+  idleUnloadMs: number;
   /** cpu: default core list for taskset / AllowedCPUs (e.g. "12-19"). */
   cpus?: string;
   /** cpu: optional cgroup MemoryHigh in MiB. */

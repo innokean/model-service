@@ -30,6 +30,7 @@ function dev(id: string, patch: Partial<DeviceView> = {}): DeviceView {
     prewarm: null,
     idleSince: 0,
     holdSince: null,
+    idleUnloadMs: 0,
     ...patch,
   };
 }
@@ -178,5 +179,54 @@ describe("decideCluster (pure scheduler rule)", () => {
     };
     assert.equal(decideCluster(busy, 50_000, policy)[0]!.do, "wait");
     assert.equal(decideCluster(busy, 91_000, policy)[0]!.do, "switch");
+  });
+
+  it("unloads an idle engine after idleUnloadMs and leaves an empty device alone", () => {
+    const lastChat = { key: "llama:qwen3.8", endedAt: 1000, toolCalls: false };
+    const ret = { key: "llama:qwen3.8", devices: ["gpu0"] };
+    // Resident on its own lastChat: nothing to return to, so wait for the unload deadline, then unload.
+    const view: ClusterView = {
+      devices: { gpu0: dev("gpu0", { current: "llama:qwen3.8", idleSince: 1000, lastChat, returnTarget: ret, idleUnloadMs: 600_000 }) },
+      tasks: [],
+    };
+    assert.deepEqual(decideCluster(view, 5000, policy), [{ do: "wait", devices: ["gpu0"], until: 601_000, reason: "idle" }]);
+    assert.deepEqual(decideCluster(view, 601_000, policy), [{ do: "unload", key: "llama:qwen3.8", devices: ["gpu0"], reason: "idle unload" }]);
+
+    // Waiting work for the resident engine wins over the unload.
+    const wanted: ClusterView = { ...view, tasks: [task("t1", { key: "llama:qwen3.8", devices: ["gpu0"], cls: "batch" })] };
+    assert.equal(decideCluster(wanted, 601_000, policy)[0]!.do, "run");
+
+    // A running lease blocks it.
+    const running: ClusterView = { devices: { gpu0: dev("gpu0", { ...view.devices.gpu0!, running: 1, freeLanes: [] }) }, tasks: [] };
+    assert.equal(decideCluster(running, 601_000, policy)[0]!.do, "wait");
+
+    // Without idleUnloadMs, no timer and no unload.
+    const off: ClusterView = { devices: { gpu0: dev("gpu0", { ...view.devices.gpu0!, idleUnloadMs: 0 }) }, tasks: [] };
+    assert.deepEqual(decideCluster(off, 601_000, policy), []);
+
+    // Empty device with no return target stays empty.
+    const empty: ClusterView = { devices: { gpu0: dev("gpu0", { current: null, idleUnloadMs: 600_000 }) }, tasks: [] };
+    assert.deepEqual(decideCluster(empty, 601_000, policy), []);
+
+    // Idle return (90 s) to lastChat still happens first when another engine is resident; the wait
+    // timer is the earlier of the two deadlines.
+    const other: ClusterView = {
+      devices: { gpu0: dev("gpu0", { current: "runtime:sd-main", idleSince: 1000, lastChat, returnTarget: ret, idleUnloadMs: 600_000 }) },
+      tasks: [],
+    };
+    assert.deepEqual(decideCluster(other, 5000, policy), [{ do: "wait", devices: ["gpu0"], until: 91_000, reason: "idle" }]);
+    assert.equal(decideCluster(other, 91_000, policy)[0]!.do, "switch");
+  });
+
+  it("unloads a multi-device engine only when every device opted in and is idle", () => {
+    const base = { current: "llama:big-moe", idleSince: 1000, idleUnloadMs: 600_000 };
+    const both: ClusterView = { devices: { gpu0: dev("gpu0", base), cpu: dev("cpu", base) }, tasks: [] };
+    assert.deepEqual(decideCluster(both, 601_000, policy), [{ do: "unload", key: "llama:big-moe", devices: ["gpu0", "cpu"], reason: "idle unload" }]);
+
+    const oneOptedOut: ClusterView = { devices: { gpu0: dev("gpu0", base), cpu: dev("cpu", { ...base, idleUnloadMs: 0 }) }, tasks: [] };
+    assert.deepEqual(decideCluster(oneOptedOut, 601_000, policy), []);
+
+    const oneBusy: ClusterView = { devices: { gpu0: dev("gpu0", base), cpu: dev("cpu", { ...base, running: 1 }) }, tasks: [] };
+    assert.ok(decideCluster(oneBusy, 601_000, policy).every((a) => a.do === "wait"));
   });
 });
