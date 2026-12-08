@@ -3,7 +3,7 @@ import { accessSync, constants, copyFileSync, existsSync, readFileSync, renameSy
 import { randomBytes } from "node:crypto";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { checkAvailability, cpuOverlaps, listRecipeTemplates, loadConfig, parseHostConfig } from "./config/loader.ts";
+import { canServeChat, checkAvailability, configDiagnostics, cpuOverlaps, listRecipeTemplates, loadConfig, parseHostConfig } from "./config/loader.ts";
 import { configPath, repoRoot } from "./config/paths.ts";
 import { checkModels, ensureHfVenv, modelPlan, resolveHfBin } from "./models/index.ts";
 import { diffUnits, serviceSettings, unitPath, updateService, userUnit } from "./systemd.ts";
@@ -15,7 +15,9 @@ import { diffUnits, serviceSettings, unitPath, updateService, userUnit } from ".
  *   npm run setup -- hf
  *   npm run setup -- recipes [list]
  *   npm run setup -- recipes enable <id> --recipe <template> [--devices gpu0,gpu1] [--device-policy first-configured]
- *                                        [--runtime <rt>] [--residency pinned|swap] [--model-id <id>] [--slots 1|2] [--persist]
+ *                                        [--runtime <rt>] [--residency pinned|swap] [--model-id <id>] [--internal] [--slots 1|2] [--persist] [--force]
+ *   npm run setup -- recipes publish <id> --chat <public-id> [--force]
+ *   npm run setup -- recipes unpublish <public-id> [--op chat]
  *   npm run setup -- recipes disable <id>
  *   npm run setup -- systemd [--show | --diff | --update]
  *   npm run setup -- check
@@ -32,13 +34,22 @@ const HELP = `Usage: npm run setup -- <subcommand>
     --device-policy <mode>          "all" (default) or "first-configured"
     --runtime <id>                  Attach to a runtime (e.g. sd-main, audio-cpu)
     --residency <pinned|swap>       Residency inside a llama-router runtime (default swap)
-    --model-id <public-id>          Also bind under endpoints.openai.chat (for llama/router-chat)
+    --model-id <public-id>          Public chat id under endpoints.openai.chat (standalone llama defaults to <id>)
+    --internal                      Do not publish a chat id (reach the entry through roles or a later publish)
     --slots <n>                     Slot count for standalone llama (default 1; >=2 enables tools-on-0)
     --persist                       Enable skip-if-clean slot-0 persistence for standalone llama
+    --force                         Replace an existing enable.<id> entry (its hand-edited fields are lost)
     --config <path>                 Override config file (must not be tracked config/host.json)
+  recipes publish <id> [options]    Bind an already enabled entry under a public id (never touches enable.<id>)
+    --chat <public-id>              endpoints.openai.chat; also --embeddings, --stt, --tts, --images
+    --force                         Re-point a public id that currently maps to another entry
+  recipes unpublish <public-id>     Remove a public id binding (--op chat|embeddings|stt|tts|images, default chat)
   recipes disable <id> [--config]   Disable a recipe in your local host config (removes its endpoint bindings)
   systemd [--show|--diff|--update]  Show, diff, or safely update ~/.config/systemd/user/model-service.service
-  check                             Offline preflight: config, hf/uv, nvidia-smi, binaries, models, systemd diff`;
+  check                             Offline preflight: config, hf/uv, nvidia-smi, binaries, models, systemd diff, endpoint hints`;
+
+export type PublishOp = "chat" | "embeddings" | "stt" | "tts" | "images";
+export const PUBLISH_OPS: PublishOp[] = ["chat", "embeddings", "stt", "tts", "images"];
 
 function writeJsonAtomic(filePath: string, data: unknown) {
   const tmp = `${filePath}.${randomBytes(6).toString("hex")}.tmp`;
@@ -81,17 +92,51 @@ export interface EnableRecipeOptions {
   runtime?: string;
   residency?: "pinned" | "swap";
   modelId?: string;
+  /** Do not create a default chat binding. */
+  internal?: boolean;
   slots?: number;
   persist?: boolean;
+  /** Replace an existing enable.<id> entry. */
+  force?: boolean;
   configFile: string;
   rootDir?: string;
 }
 
-export function enableRecipeInConfig(opts: EnableRecipeOptions): void {
+export interface EnableRecipeResult {
+  /** Public chat id written under endpoints.openai.chat, or null when nothing was published. */
+  chatId: string | null;
+  adapter: string;
+}
+
+function openaiMap(raw: Record<string, unknown>, op: PublishOp): Record<string, string> {
+  const endpoints = ((raw.endpoints ??= {}) as Record<string, unknown>);
+  const openai = ((endpoints.openai ??= {}) as Record<string, unknown>);
+  return ((openai[op] ??= {}) as Record<string, string>);
+}
+
+/** Set `endpoints.openai.<op>[publicId] = entry`, refusing to re-point an id that maps elsewhere unless forced. */
+function bindPublicId(raw: Record<string, unknown>, op: PublishOp, publicId: string, entry: string, force: boolean): boolean {
+  const map = openaiMap(raw, op);
+  const current = map[publicId];
+  if (current === entry) return false;
+  if (current !== undefined && !force) {
+    throw new Error(`endpoints.openai.${op}.${publicId} already maps to "${current}" (pass --force to re-point it to "${entry}")`);
+  }
+  map[publicId] = entry;
+  return true;
+}
+
+export function enableRecipeInConfig(opts: EnableRecipeOptions): EnableRecipeResult {
   const rootDir = opts.rootDir ?? repoRoot;
   assertEditableConfig(opts.configFile, rootDir);
   const raw = JSON.parse(readFileSync(opts.configFile, "utf8")) as Record<string, unknown>;
   const enable = ((raw.enable ??= {}) as Record<string, unknown>);
+  if (opts.id in enable && !opts.force) {
+    throw new Error(
+      `"${opts.id}" is already enabled in ${opts.configFile}; use "recipes publish ${opts.id} --chat <public-id>" to expose it, or pass --force to replace the entry`,
+    );
+  }
+  if (opts.internal && opts.modelId) throw new Error("--internal and --model-id are mutually exclusive");
 
   const entry: Record<string, unknown> = { recipe: opts.recipe };
   if (opts.runtime) {
@@ -115,16 +160,55 @@ export function enableRecipeInConfig(opts: EnableRecipeOptions): void {
 
   enable[opts.id] = entry;
 
-  if (opts.modelId) {
-    const endpoints = ((raw.endpoints ??= {}) as Record<string, unknown>);
-    const openai = ((endpoints.openai ??= {}) as Record<string, unknown>);
-    const chat = ((openai.chat ??= {}) as Record<string, string>);
-    chat[opts.modelId] = opts.id;
-  }
+  // Validate the entry itself first so the default-binding decision sees the resolved adapter.
+  const resolved = parseHostConfig(raw, opts.configFile, { rootDir }).enabled[opts.id]!;
+  // Standalone llama entries are published under their own id unless told otherwise; router models,
+  // sd recipes, http and cli entries need an explicit --model-id or a later `recipes publish`.
+  const chatId = opts.modelId ?? (!opts.internal && resolved.adapter === "llama" && canServeChat(resolved) ? opts.id : null);
+  if (chatId !== null) bindPublicId(raw, "chat", chatId, opts.id, false);
 
   // Validate the updated config strictly before touching disk!
   parseHostConfig(raw, opts.configFile, { rootDir });
   writeJsonAtomic(opts.configFile, raw);
+  return { chatId, adapter: resolved.adapter };
+}
+
+export interface PublishOptions {
+  entry: string;
+  op: PublishOp;
+  publicId: string;
+  force?: boolean;
+  configFile: string;
+  rootDir?: string;
+}
+
+/**
+ * Binding-only operation: `endpoints.openai.<op>[publicId] = entry` for an already enabled entry.
+ * The loader's endpoint validation applies the capability predicate for the op (chat, embeddings, ...).
+ */
+export function publishInConfig(opts: PublishOptions): { changed: boolean } {
+  const rootDir = opts.rootDir ?? repoRoot;
+  assertEditableConfig(opts.configFile, rootDir);
+  const raw = JSON.parse(readFileSync(opts.configFile, "utf8")) as Record<string, unknown>;
+  const enable = (raw.enable ?? {}) as Record<string, unknown>;
+  if (!(opts.entry in enable)) throw new Error(`"${opts.entry}" is not enabled in ${opts.configFile} (run "recipes enable" first)`);
+  const changed = bindPublicId(raw, opts.op, opts.publicId, opts.entry, opts.force ?? false);
+  if (!changed) return { changed };
+  parseHostConfig(raw, opts.configFile, { rootDir });
+  writeJsonAtomic(opts.configFile, raw);
+  return { changed };
+}
+
+export function unpublishInConfig(publicId: string, op: PublishOp, configFile: string, rootDir = repoRoot): { entry: string } {
+  assertEditableConfig(configFile, rootDir);
+  const raw = JSON.parse(readFileSync(configFile, "utf8")) as Record<string, unknown>;
+  const map = openaiMap(raw, op);
+  const entry = map[publicId];
+  if (entry === undefined) throw new Error(`endpoints.openai.${op}.${publicId} is not bound in ${configFile}`);
+  delete map[publicId];
+  parseHostConfig(raw, configFile, { rootDir });
+  writeJsonAtomic(configFile, raw);
+  return { entry };
 }
 
 export function disableRecipeInConfig(id: string, configFile: string, rootDir = repoRoot): { removedEndpoints: string[] } {
@@ -221,6 +305,7 @@ async function runCheck() {
 
   const overlaps = cpuOverlaps(cfg);
   for (const w of overlaps) console.log(`CPU warning: ${w}`);
+  for (const w of configDiagnostics(cfg)) console.log(`Endpoint hint: ${w}`);
 
   const plan = modelPlan(cfg);
   const mc = checkModels(plan, cfg.modelsDir, cfg.sdRoot);
@@ -323,7 +408,7 @@ export async function main(args = process.argv.slice(2)) {
       const cfgFile = flagValue(rest, "--config") ? resolve(flagValue(rest, "--config")!) : configPath();
       const devicesRaw = flagValue(rest, "--devices");
       const slotsRaw = flagValue(rest, "--slots");
-      enableRecipeInConfig({
+      const result = enableRecipeInConfig({
         id,
         recipe,
         ...(devicesRaw ? { devices: devicesRaw.split(",").map((s) => s.trim()).filter(Boolean) } : {}),
@@ -333,10 +418,42 @@ export async function main(args = process.argv.slice(2)) {
         ...(flagValue(rest, "--model-id") ? { modelId: flagValue(rest, "--model-id") } : {}),
         ...(slotsRaw ? { slots: Number(slotsRaw) } : {}),
         persist: rest.includes("--persist"),
+        internal: rest.includes("--internal"),
+        force: rest.includes("--force"),
         configFile: cfgFile,
       });
-      console.log(`Enabled "${id}" (${recipe}) in ${cfgFile}`);
+      const published = result.chatId !== null ? `chat: "${result.chatId}"` : "not published";
+      console.log(`Enabled "${id}" (${recipe}) in ${cfgFile} (${published})`);
+      if (result.chatId === null && result.adapter !== "sd-recipe" && result.adapter !== "cli") {
+        console.log(`Hint: expose it with \`npm run setup -- recipes publish ${id} --chat <public-id>\` or bind it under endpoints.roles`);
+      }
       console.log("Next: stop model-service, run `npm run models -- install`, then `systemctl --user start model-service`");
+      return;
+    }
+    if (action === "publish") {
+      const entry = rest[1];
+      const ops = PUBLISH_OPS.filter((op) => flagValue(rest, `--${op}`) !== undefined);
+      if (!entry || entry.startsWith("--") || ops.length !== 1) {
+        throw new Error("usage: npm run setup -- recipes publish <id> (--chat|--embeddings|--stt|--tts|--images) <public-id> [--force] [--config <path>]");
+      }
+      const op = ops[0]!;
+      const publicId = flagValue(rest, `--${op}`)!;
+      const cfgFile = flagValue(rest, "--config") ? resolve(flagValue(rest, "--config")!) : configPath();
+      const { changed } = publishInConfig({ entry, op, publicId, force: rest.includes("--force"), configFile: cfgFile });
+      console.log(changed ? `Published "${entry}" as ${op} "${publicId}" in ${cfgFile}` : `Already published: ${op} "${publicId}" -> "${entry}"`);
+      if (changed) console.log("Next: restart model-service (`systemctl --user restart model-service`)");
+      return;
+    }
+    if (action === "unpublish") {
+      const publicId = rest[1];
+      const op = (flagValue(rest, "--op") ?? "chat") as PublishOp;
+      if (!publicId || publicId.startsWith("--") || !PUBLISH_OPS.includes(op)) {
+        throw new Error("usage: npm run setup -- recipes unpublish <public-id> [--op chat|embeddings|stt|tts|images] [--config <path>]");
+      }
+      const cfgFile = flagValue(rest, "--config") ? resolve(flagValue(rest, "--config")!) : configPath();
+      const { entry } = unpublishInConfig(publicId, op, cfgFile);
+      console.log(`Removed ${op} "${publicId}" -> "${entry}" from ${cfgFile}`);
+      console.log("Next: restart model-service (`systemctl --user restart model-service`)");
       return;
     }
     if (action === "disable") {
@@ -348,7 +465,7 @@ export async function main(args = process.argv.slice(2)) {
       console.log("Next: restart model-service (`systemctl --user restart model-service`)");
       return;
     }
-    throw new Error(`unknown recipes subcommand "${action}"; expected list, enable, or disable`);
+    throw new Error(`unknown recipes subcommand "${action}"; expected list, enable, publish, unpublish, or disable`);
   }
 
   if (sub === "check") {

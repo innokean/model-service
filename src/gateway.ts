@@ -195,6 +195,7 @@ export class Gateway {
       const e = this.cfg.enabled[entryId]!;
       const why = this.unavailable.get(e.id);
       const capabilities = ["chat", ...(this.cfg.endpoints.openai.embeddings[publicId] ? ["embeddings"] : [])];
+      const meta = { ...(e.description ? { description: e.description } : {}), tags: e.tags };
       if (e.adapter === "llama") {
         data.push({
           id: publicId,
@@ -202,6 +203,7 @@ export class Gateway {
           created: 0,
           owned_by: "model-service",
           capabilities,
+          ...meta,
           name: e.name,
           context_length: advertisedContext(e),
           input_modalities: e.input,
@@ -217,6 +219,7 @@ export class Gateway {
           created: 0,
           owned_by: "model-service",
           capabilities,
+          ...meta,
           name: publicId,
           context_length: e.ctxSize,
           input_modalities: e.mmproj ? ["text", "image"] : ["text"],
@@ -232,6 +235,7 @@ export class Gateway {
           created: 0,
           owned_by: "model-service",
           capabilities,
+          ...meta,
           name: publicId,
           available: !why,
           ...(why ? { reason: why } : {}),
@@ -240,6 +244,7 @@ export class Gateway {
     }
     for (const [publicId, entryId] of Object.entries(this.cfg.endpoints.openai.embeddings)) {
       if (this.cfg.endpoints.openai.chat[publicId]) continue;
+      const e = this.cfg.enabled[entryId]!;
       const why = this.unavailable.get(entryId);
       data.push({
         id: publicId,
@@ -247,6 +252,8 @@ export class Gateway {
         created: 0,
         owned_by: "model-service",
         capabilities: ["embeddings"],
+        ...(e.description ? { description: e.description } : {}),
+        tags: e.tags,
         available: !why,
         ...(why ? { reason: why } : {}),
       });

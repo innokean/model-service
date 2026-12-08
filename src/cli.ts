@@ -28,6 +28,7 @@ async function post(path: string, body: unknown) {
 interface ModelInfo {
   id: string;
   name?: string;
+  description?: string;
   capabilities?: string[];
   context_length?: number;
   input_modalities?: ("text" | "image")[];
@@ -68,29 +69,33 @@ model:
     },
   };
 
+  // OpenCode provider format (opencode.jsonc `provider.<id>`): one entry per chat model plus a
+  // `<id>:interactive` entry for every secondary model, so a side consult (e.g. a medical question)
+  // swaps the GPU briefly and the scheduler returns to the primary model afterwards. The shared
+  // X-Client-Id keeps the main session and its consults in one exclusivity session.
+  const ocModel = (m: ModelInfo, suffix = "") => ({
+    name: `${m.name ?? m.id}${suffix}`,
+    limit: { context: ctx(m), output: ctx(m) >= 65536 ? 16384 : 8192 },
+    attachment: (m.input_modalities ?? []).includes("image"),
+  });
   const opencode = {
     $schema: "https://opencode.ai/config.json",
     provider: {
       "model-service": {
         npm: "@ai-sdk/openai-compatible",
         name: "model-service",
-        options: { baseURL: `${base}/v1`, timeout: false },
-        models: Object.fromEntries(
-          models.map((m) => [
-            m.id,
-            {
-              name: m.name ?? m.id,
-              limit: { context: ctx(m), output: ctx(m) >= 65536 ? 16384 : 8192 },
-              attachment: (m.input_modalities ?? []).includes("image"),
-            },
-          ]),
-        ),
+        options: { baseURL: `${base}/v1`, timeout: false, headers: { "X-Client-Id": "opencode" } },
+        models: Object.fromEntries([
+          ...models.map((m) => [m.id, ocModel(m)]),
+          ...models.slice(1).map((m) => [`${m.id}:interactive`, ocModel(m, " (consult)")]),
+        ]),
       },
     },
   };
+  const descriptions = models.filter((m) => m.description).map((m) => `#   ${m.id}: ${m.description}`);
 
   process.stdout.write(
-    `${hermes}\n\n# pi: ~/.pi/agent/models.json\n${JSON.stringify(pi, null, 2)}\n\n# opencode: opencode.json\n${JSON.stringify(opencode, null, 2)}\n`,
+    `${hermes}\n\n# pi: ~/.pi/agent/models.json\n${JSON.stringify(pi, null, 2)}\n\n# opencode: ~/.config/opencode/opencode.jsonc\n${descriptions.length ? `# models:\n${descriptions.join("\n")}\n` : ""}${JSON.stringify(opencode, null, 2)}\n`,
   );
 }
 

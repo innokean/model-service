@@ -18,7 +18,14 @@ export function apiIndex(cfg: ResolvedConfig, unavailable: Map<string, string>) 
       const e = cfg.enabled[target];
       const runtimeKey = e && "runtime" in e ? `runtime:${e.runtime}` : undefined;
       const reason = runtimeKey ? why(target, runtimeKey) : why(target);
-      return { id, target, available: !reason, ...(reason ? { reason } : {}) };
+      return {
+        id,
+        target,
+        ...(e?.description ? { description: e.description } : {}),
+        tags: e?.tags ?? [],
+        available: !reason,
+        ...(reason ? { reason } : {}),
+      };
     });
 
   return {

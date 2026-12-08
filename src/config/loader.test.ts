@@ -4,11 +4,14 @@ import { describe, it } from "node:test";
 import {
   advertisedContext,
   canServeChat,
+  canServeEmbeddings,
   checkAvailability,
   ConfigError,
+  configDiagnostics,
   cpuOverlaps,
   expandCommand,
   listRecipeTemplates,
+  iniLinesFromArgs,
   llamaArgs,
   loadConfig,
   parseHostConfig,
@@ -116,6 +119,87 @@ describe("v2 config loader", () => {
     assert.match(ini, /n-gpu-layers = 99/);
     assert.match(ini, /\[pe-qwen\]/);
     assert.match(ini, /\[lfm3\]/);
+    // The recipe's args (["-ngl", "99", "--jinja"]) become per-model preset keys instead of being dropped.
+    assert.deepEqual(pe.args, ["-ngl", "99", "--jinja"]);
+    assert.match(ini, /\[pe-qwen\]\n(.*\n)*?ngl = 99\njinja = true/);
+  });
+
+  it("refuses env/thinking on a llama recipe attached to a router and translates args into preset keys", () => {
+    const withRouter = (entry: Record<string, unknown>) => {
+      const h = baseHost() as Record<string, unknown>;
+      (h.devices as Record<string, unknown>).gpu1 = { kind: "gpu", uuid: "1", reserveMiB: 512, home: "aux-gpu1" };
+      (h.runtimes as Record<string, unknown>)["aux-gpu1"] = { adapter: "llama-router", binary: "llama", devices: ["gpu1"] };
+      (h.enable as Record<string, unknown>)["pe-qwen"] = { recipe: "pe/qwen-vl-8b", runtime: "aux-gpu1", ...entry };
+      return parseHostConfig(h, "host-2gpu.json", { rootDir: repoRoot });
+    };
+    assert.throws(() => withRouter({ env: { X: "1" } }), /enable\.pe-qwen\.env: not supported/);
+    assert.throws(() => withRouter({ thinking: { budgetTokens: 1, budgetMessage: "x" } }), /enable\.pe-qwen\.thinking: not supported/);
+    assert.throws(() => withRouter({ args: ["--port", "1"] }), /owned by model-service/);
+    assert.throws(() => iniLinesFromArgs(["99"], "x"), /not a flag/);
+    assert.throws(() => withRouter({ args: ["--chat-template", "a;b"] }), /may not contain/);
+    const cfg = withRouter({ args: ["--seed", "-1", "--flash-attn", "on", "--no-mmap"] });
+    const ini = routerIni(cfg, "aux-gpu1");
+    assert.match(ini, /seed = -1\nflash-attn = on\nno-mmap = true/);
+    assert.deepEqual(iniLinesFromArgs(["-t", "8", "--verbose"], "x"), ["t = 8", "verbose = true"]);
+  });
+
+  it("wires embeddings: llama flag adds --embeddings and drops chat, router capability writes the preset key", () => {
+    const h = baseHost() as Record<string, unknown>;
+    (h.devices as Record<string, unknown>).gpu1 = { kind: "gpu", uuid: "1", reserveMiB: 512, home: "aux-gpu1" };
+    (h.runtimes as Record<string, unknown>)["aux-gpu1"] = { adapter: "llama-router", binary: "llama", devices: ["gpu1"] };
+    (h.enable as Record<string, unknown>)["embed-solo"] = { recipe: "pe/qwen-vl-8b", devices: ["gpu1"], embeddings: true };
+    (h.enable as Record<string, unknown>)["embed-router"] = {
+      recipe: "pe/qwen-vl-8b", runtime: "aux-gpu1", capabilities: { chat: false, embeddings: true },
+    };
+    (h.endpoints as Record<string, Record<string, unknown>>).openai!.embeddings = { solo: "embed-solo", router: "embed-router" };
+    const cfg = parseHostConfig(h, "embed.json", { rootDir: repoRoot });
+    const solo = cfg.enabled["embed-solo"] as EnabledLlama;
+    assert.equal(solo.embeddings, true);
+    assert.ok(llamaArgs(solo, "/tmp/slots").includes("--embeddings"));
+    assert.equal(canServeChat(solo), false);
+    assert.equal(canServeEmbeddings(solo), true);
+    const router = cfg.enabled["embed-router"] as EnabledLlamaRouterModel;
+    assert.equal(canServeChat(router), false);
+    assert.equal(canServeEmbeddings(router), true);
+    assert.match(routerIni(cfg, "aux-gpu1"), /\[embed-router\]\n(.*\n)*?embeddings = true/);
+    // An embeddings entry cannot be published as chat.
+    (h.endpoints as Record<string, Record<string, unknown>>).openai!.chat = { ...(h.endpoints as Record<string, Record<string, unknown>>).openai!.chat as object, e: "embed-solo" };
+    assert.throws(() => parseHostConfig(h, "embed.json", { rootDir: repoRoot }), /endpoints\.openai\.chat\.e/);
+    // The flag is owned: a recipe/enable may not pass it by hand.
+    const byHand = baseHost() as Record<string, unknown>;
+    (byHand.enable as Record<string, unknown>)["qwen3.8"] = { recipe: "llm/qwen3.8-27b", devices: ["gpu0"], args: ["--embeddings"], slots: { count: 2, routing: "tools-on-0" } };
+    assert.throws(() => parseHostConfig(byHand, "embed.json", { rootDir: repoRoot }), /owned by model-service/);
+  });
+
+  it("carries description/tags from recipe with enable override and reports non-fatal diagnostics", () => {
+    const h = baseHost() as Record<string, unknown>;
+    (h.enable as Record<string, unknown>)["qwen3.8"] = {
+      ...(h.enable as Record<string, Record<string, unknown>>)["qwen3.8"],
+      description: "General coding model", tags: ["general", "code", "code"],
+    };
+    (h.enable as Record<string, unknown>)["qwen-image-21"] = { recipe: "sd/qwen-image-21", runtime: "sd-main", tags: ["t2i"] };
+    const cfg = parseHostConfig(h, "meta.json", { rootDir: repoRoot });
+    assert.equal((cfg.enabled["qwen3.8"] as EnabledLlama).description, "General coding model");
+    assert.deepEqual((cfg.enabled["qwen3.8"] as EnabledLlama).tags, ["general", "code"]);
+    assert.deepEqual((cfg.enabled["qwen-image-21"] as EnabledSdRecipe).tags, ["t2i"]);
+    assert.deepEqual((cfg.enabled.lfm3 as EnabledLlamaRouterModel).tags, []);
+    assert.equal((cfg.enabled.lfm3 as EnabledLlamaRouterModel).description, undefined);
+    assert.deepEqual(configDiagnostics(cfg), []);
+
+    // Diagnostics: an unpublished chat-capable entry, a role whose target has no chat alias, and alias groups.
+    const d = baseHost() as Record<string, unknown>;
+    (d.enable as Record<string, unknown>)["pe-solo"] = { recipe: "pe/qwen-vl-8b", devices: ["gpu0"] };
+    (d.enable as Record<string, unknown>)["pe-role"] = { recipe: "pe/qwen-vl-8b", devices: ["gpu0"] };
+    d.endpoints = {
+      openai: { chat: { "qwen3.8-27b": "qwen3.8", coder: "qwen3.8" }, stt: { lfm3: "lfm3" }, tts: { lfm3: "lfm3" } },
+      upstream: { sd: "sd-main" },
+      roles: { enhance: "pe-role" },
+    };
+    const diag = configDiagnostics(parseHostConfig(d, "diag.json", { rootDir: repoRoot }));
+    assert.equal(diag.length, 3, diag.join("\n"));
+    assert.match(diag[0]!, /"pe-solo" is chat-capable but has no endpoints\.openai\.chat binding/);
+    assert.match(diag[1]!, /role "enhance" -> "pe-role" has no endpoints\.openai\.chat binding/);
+    assert.match(diag[2]!, /"qwen3.8-27b", "coder" all resolve to "qwen3.8"/);
   });
 
   it("supports multi-device GPU+CPU claims with systemd-scope isolation and detects CPU core overlaps", () => {
@@ -227,10 +311,11 @@ describe("v2 config loader", () => {
     assert.throws(() => parse(openai(withAux(), { chat: { stt: "whisper" } })), /endpoints\.openai\.chat\.stt/);
     parse(openai(withAux(), { chat: { "qwen3.8-27b": "qwen3.8", pe: "pe-router" } }));
 
-    // endpoints.openai.embeddings requires the protocol on http entries.
+    // endpoints.openai.embeddings requires the protocol on http entries and the embeddings flag on llama entries.
     assert.throws(() => parse(openai(withAux(), { embeddings: { stt: "whisper" } })), /endpoints\.openai\.embeddings\.stt/);
     assert.throws(() => parse(openai(withAux(), { embeddings: { img: "qwen-image-21" } })), /endpoints\.openai\.embeddings\.img/);
-    parse(openai(withAux(), { embeddings: { embed: "pe-solo" } }));
+    assert.throws(() => parse(openai(withAux(), { embeddings: { embed: "pe-solo" } })), /endpoints\.openai\.embeddings\.embed/);
+    assert.throws(() => parse(openai(withAux(), { embeddings: { embed: "pe-router" } })), /endpoints\.openai\.embeddings\.embed/);
   });
 
   it("checkAvailability marks only missing entries unavailable and keeps slotFingerprint sensitive to args", () => {

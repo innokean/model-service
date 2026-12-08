@@ -193,7 +193,13 @@ export interface CliOutputDef {
 
 export type HttpProtocol = "upstream" | "openai-chat" | "openai-embeddings" | "openai-stt" | "openai-tts" | "openai-images";
 
-export interface EnabledLlama {
+/** Operator-facing metadata shared by every enabled entry (recipe `description`/`tags`, enable may override). */
+export interface EntryMeta {
+  description?: string;
+  tags: string[];
+}
+
+export interface EnabledLlama extends EntryMeta {
   id: string;
   recipeId: string;
   adapter: "llama";
@@ -217,9 +223,11 @@ export interface EnabledLlama {
   input: ("text" | "image")[];
   tools: boolean;
   thinking?: ThinkingSpec;
+  /** Started with `--embeddings`: serves /v1/embeddings only, never chat. */
+  embeddings: boolean;
 }
 
-export interface EnabledLlamaRouterModel {
+export interface EnabledLlamaRouterModel extends EntryMeta {
   id: string;
   recipeId: string;
   adapter: "llama-router-model";
@@ -231,14 +239,17 @@ export interface EnabledLlamaRouterModel {
   mmproj?: string;
   ctxSize: number;
   memMiB?: number;
+  /** Extra llama-server flags, written as per-model ini keys in the router preset. */
+  args: string[];
   capabilities: {
     chat: boolean;
+    embeddings?: boolean;
     stt?: SttCapability;
     tts?: TtsCapability;
   };
 }
 
-export interface EnabledSdRecipe {
+export interface EnabledSdRecipe extends EntryMeta {
   id: string;
   recipeId: string;
   adapter: "sd-recipe";
@@ -254,7 +265,7 @@ export interface EnabledSdRecipe {
   enhancer: { family: "qwen" | "flux3" | "ideogram" | null; default: boolean };
 }
 
-export interface EnabledHttp {
+export interface EnabledHttp extends EntryMeta {
   id: string;
   recipeId: string;
   adapter: "http";
@@ -273,7 +284,7 @@ export interface EnabledHttp {
   readyTimeoutMs: number;
 }
 
-export interface EnabledCli {
+export interface EnabledCli extends EntryMeta {
   id: string;
   recipeId: string;
   adapter: "cli";

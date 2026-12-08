@@ -292,6 +292,7 @@ export function registryView(cfg: ResolvedConfig, unavailable: Map<string, strin
   const llamas = enabled.filter((e): e is EnabledLlama => e.adapter === "llama");
   const cliEntries = enabled.filter((e): e is EnabledCli => e.adapter === "cli");
   const httpEntries = enabled.filter((e): e is EnabledHttp => e.adapter === "http");
+  const routerModels = enabled.filter((e): e is EnabledLlamaRouterModel => e.adapter === "llama-router-model");
 
   return {
     schemaVersion: 2,
@@ -310,6 +311,17 @@ export function registryView(cfg: ResolvedConfig, unavailable: Map<string, strin
       slots: e.slots.count,
       persist: e.slots.persist !== "none",
       unavailable: why(e.id),
+    })),
+    /** Models hosted inside llama-router runtimes (e.g. enhancers on an aux GPU); additive next to `profiles`. */
+    routerModels: routerModels.map((m) => ({
+      id: m.id,
+      runtime: m.runtime,
+      devices: cfg.runtimes[m.runtime]?.devices ?? [],
+      residency: m.residency,
+      chat: m.capabilities.chat,
+      embeddings: m.capabilities.embeddings === true,
+      context: m.ctxSize,
+      unavailable: why(m.id, `runtime:${m.runtime}`),
     })),
     recipes: sdRecipes.map((r) => ({
       id: r.id,

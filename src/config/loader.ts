@@ -48,6 +48,7 @@ export const OWNED_LLAMA_FLAGS = [
   "--cache-idle-slots", "--no-cache-idle-slots", "--kv-unified-per-slot",
   "-ctxcp", "--ctx-checkpoints", "--swa-checkpoints",
   "--port", "--host", "--api-key", "--api-key-file", "--slot-save-path",
+  "--embedding", "--embeddings",
 ];
 
 export const OWNED_SD_FLAGS = [
@@ -374,7 +375,7 @@ function parsePolicy(raw: unknown): PolicySpec {
 
 function parseCapabilities(raw: unknown, at: string): EnabledLlamaRouterModel["capabilities"] {
   const o = obj(raw ?? {}, at);
-  checkKeys(o, new Set(["chat", "stt", "tts"]), at);
+  checkKeys(o, new Set(["chat", "embeddings", "stt", "tts"]), at);
   let stt: SttCapability | undefined;
   if (o.stt !== undefined && o.stt !== false && o.stt !== null) {
     const so = obj(o.stt, `${at}.stt`);
@@ -399,8 +400,51 @@ function parseCapabilities(raw: unknown, at: string): EnabledLlamaRouterModel["c
       request: obj(to.request ?? {}, `${at}.tts.request`),
     };
   }
-  return { chat: bool(o, "chat", at, false), ...(stt ? { stt } : {}), ...(tts ? { tts } : {}) };
+  const embeddings = bool(o, "embeddings", at, false);
+  return { chat: bool(o, "chat", at, false), ...(embeddings ? { embeddings } : {}), ...(stt ? { stt } : {}), ...(tts ? { tts } : {}) };
 }
+
+/** `description` / `tags` from a recipe, with the enable entry overriding either. */
+function parseMeta(rec: Json, eo: Json, recipeAt: string, at: string): { description?: string; tags: string[] } {
+  const description = optStr(eo, "description", at) ?? optStr(rec, "description", recipeAt);
+  const tags = eo.tags !== undefined ? strArr(eo, "tags", at) : strArr(rec, "tags", recipeAt);
+  if (tags.some((t) => t === "")) throw new ConfigError(`${at}.tags: expected non-empty strings`);
+  return { ...(description !== undefined ? { description } : {}), tags: [...new Set(tags)] };
+}
+
+const INI_IDENT = /^[a-zA-Z_][a-zA-Z0-9_.-]*$/;
+
+/**
+ * Translate llama-server command-line args into llama-server preset ini lines (`--flag value` ->
+ * `flag = value`, bare `--flag` -> `flag = true`). The preset parser accepts every flag name with
+ * its dashes stripped; values stop at `;`, `#`, or a newline, so those are refused.
+ */
+export function iniLinesFromArgs(args: string[], at: string): string[] {
+  const lines: string[] = [];
+  for (let i = 0; i < args.length; i++) {
+    const tok = args[i]!;
+    if (!tok.startsWith("-")) throw new ConfigError(`${at}: "${tok}" is not a flag (router model args must be "--flag" or "--flag value" pairs)`);
+    if (OWNED_LLAMA_FLAGS.includes(tok)) throw new ConfigError(`${at}: "${tok}" is owned by model-service`);
+    const key = tok.replace(/^-+/, "");
+    if (!INI_IDENT.test(key)) throw new ConfigError(`${at}: "${tok}" cannot be written as a preset key`);
+    const next = args[i + 1];
+    const hasValue = next !== undefined && (!next.startsWith("-") || /^-\d/.test(next));
+    if (hasValue) {
+      if (/[;#\n]/.test(next)) throw new ConfigError(`${at}: value for "${tok}" may not contain ";", "#", or a newline`);
+      lines.push(`${key} = ${next}`);
+      i++;
+    } else {
+      lines.push(`${key} = true`);
+    }
+  }
+  return lines;
+}
+
+/** Shared llama recipe keys (standalone or attached to a router runtime). */
+const LLAMA_RECIPE_KEYS = new Set([
+  "adapter", "binary", "name", "description", "tags", "files", "context", "ctxCheckpoints", "args", "env",
+  "input", "tools", "thinking", "embeddings", "defaults", "requires",
+]);
 
 export interface LoadOptions {
   /** Base directory for resolving checkout-relative paths in host.json. Defaults to repoRoot. */
@@ -549,7 +593,13 @@ export function parseHostConfig(raw: unknown, cfgPath: string, options: LoadOpti
 
     if (adapter === "llama" && eo.runtime !== undefined) {
       // A llama recipe attached to a llama-router runtime becomes a router model (e.g., PE on gpu1 aux router).
-      checkKeys(eo, new Set(["recipe", "runtime", "residency", "ctxSize", "memMiB", "capabilities"]), at);
+      checkKeys(rec, LLAMA_RECIPE_KEYS, `recipe ${recipeId}`);
+      checkKeys(eo, new Set(["recipe", "runtime", "residency", "ctxSize", "memMiB", "capabilities", "args", "description", "tags", "env", "thinking"]), at);
+      for (const k of ["env", "thinking"] as const) {
+        if (eo[k] !== undefined || rec[k] !== undefined) {
+          throw new ConfigError(`${at}.${k}: not supported for a llama recipe attached to a llama-router runtime (per-model env/thinking cannot be expressed in a router preset)`);
+        }
+      }
       const runtimeId = str(eo, "runtime", at);
       const rt = runtimes[runtimeId];
       if (!rt || rt.adapter !== "llama-router") throw new ConfigError(`${at}.runtime: "${runtimeId}" is not a llama-router runtime`);
@@ -560,8 +610,12 @@ export function parseHostConfig(raw: unknown, cfgPath: string, options: LoadOpti
       if (!files.model) throw new ConfigError(`recipe ${recipeId}.files.model: required`);
       const ctxSize = int(eo, "ctxSize", at, int(rec, "context", `recipe ${recipeId}`, 32768, 512), 512);
       const memMiB = optInt(eo, "memMiB", at, 1);
-      const capabilities = parseCapabilities(eo.capabilities ?? { chat: true }, `${at}.capabilities`);
+      const recipeEmbeddings = bool(rec, "embeddings", `recipe ${recipeId}`, false);
+      const capabilities = parseCapabilities(eo.capabilities ?? { chat: !recipeEmbeddings, embeddings: recipeEmbeddings }, `${at}.capabilities`);
+      const args = [...strArr(rec, "args", `recipe ${recipeId}`), ...strArr(eo, "args", at)];
+      iniLinesFromArgs(args, `${at}.args`);
       enabled[id] = {
+        ...parseMeta(rec, eo, `recipe ${recipeId}`, at),
         id,
         recipeId,
         adapter: "llama-router-model",
@@ -573,14 +627,15 @@ export function parseHostConfig(raw: unknown, cfgPath: string, options: LoadOpti
         ...(files.mmproj ? { mmproj: files.mmproj.path } : {}),
         ctxSize,
         ...(memMiB !== undefined ? { memMiB } : {}),
+        args,
         capabilities,
       } satisfies EnabledLlamaRouterModel;
       continue;
     }
 
     if (adapter === "llama") {
-      checkKeys(rec, new Set(["adapter", "binary", "name", "files", "context", "ctxCheckpoints", "args", "env", "input", "tools", "thinking", "defaults", "requires"]), `recipe ${recipeId}`);
-      checkKeys(eo, new Set(["recipe", "binary", "name", "devices", "devicePolicy", "context", "ctxCheckpoints", "slots", "args", "env", "isolation", "readyTimeoutMs", "thinking"]), at);
+      checkKeys(rec, LLAMA_RECIPE_KEYS, `recipe ${recipeId}`);
+      checkKeys(eo, new Set(["recipe", "binary", "name", "description", "tags", "devices", "devicePolicy", "context", "ctxCheckpoints", "slots", "args", "env", "isolation", "readyTimeoutMs", "thinking", "embeddings"]), at);
       const placement = parseDevicePlacement(eo, devices, at);
       const binary = str(eo, "binary", at, str(rec, "binary", `recipe ${recipeId}`, "llama"));
       const binaryPath = resolveBinary(binary, binaries, rootDir, `${at}.binary`);
@@ -612,7 +667,9 @@ export function parseHostConfig(raw: unknown, cfgPath: string, options: LoadOpti
         checkKeys(to, new Set(["budgetTokens", "budgetMessage"]), `${at}.thinking`);
         thinking = { budgetTokens: int(to, "budgetTokens", `${at}.thinking`, undefined, 1), budgetMessage: str(to, "budgetMessage", `${at}.thinking`) };
       }
+      const embeddings = eo.embeddings !== undefined ? bool(eo, "embeddings", at, false) : bool(rec, "embeddings", `recipe ${recipeId}`, false);
       enabled[id] = {
+        ...parseMeta(rec, eo, `recipe ${recipeId}`, at),
         id,
         recipeId,
         adapter: "llama",
@@ -634,10 +691,11 @@ export function parseHostConfig(raw: unknown, cfgPath: string, options: LoadOpti
         input: input as ("text" | "image")[],
         tools: bool(rec, "tools", `recipe ${recipeId}`, true),
         ...(thinking ? { thinking } : {}),
+        embeddings,
       } satisfies EnabledLlama;
     } else if (adapter === "llama-router-model") {
-      checkKeys(rec, new Set(["adapter", "files", "ctxSize", "memMiB", "capabilities", "requires"]), `recipe ${recipeId}`);
-      checkKeys(eo, new Set(["recipe", "runtime", "residency", "ctxSize", "memMiB", "capabilities"]), at);
+      checkKeys(rec, new Set(["adapter", "description", "tags", "files", "ctxSize", "memMiB", "capabilities", "args", "requires"]), `recipe ${recipeId}`);
+      checkKeys(eo, new Set(["recipe", "runtime", "residency", "ctxSize", "memMiB", "capabilities", "args", "description", "tags"]), at);
       const runtimeId = str(eo, "runtime", at);
       const rt = runtimes[runtimeId];
       if (!rt || rt.adapter !== "llama-router") throw new ConfigError(`${at}.runtime: "${runtimeId}" is not a llama-router runtime`);
@@ -649,7 +707,10 @@ export function parseHostConfig(raw: unknown, cfgPath: string, options: LoadOpti
       const ctxSize = int(eo, "ctxSize", at, int(rec, "ctxSize", `recipe ${recipeId}`, 8192, 512), 512);
       const memMiB = optInt(eo, "memMiB", at, 1) ?? optInt(rec, "memMiB", `recipe ${recipeId}`, 1);
       const capabilities = parseCapabilities(eo.capabilities ?? rec.capabilities, `${at}.capabilities`);
+      const args = [...strArr(rec, "args", `recipe ${recipeId}`), ...strArr(eo, "args", at)];
+      iniLinesFromArgs(args, `${at}.args`);
       enabled[id] = {
+        ...parseMeta(rec, eo, `recipe ${recipeId}`, at),
         id,
         recipeId,
         adapter: "llama-router-model",
@@ -661,11 +722,12 @@ export function parseHostConfig(raw: unknown, cfgPath: string, options: LoadOpti
         ...(files.mmproj ? { mmproj: files.mmproj.path } : {}),
         ctxSize,
         ...(memMiB !== undefined ? { memMiB } : {}),
+        args,
         capabilities,
       } satisfies EnabledLlamaRouterModel;
     } else if (adapter === "sd-recipe") {
-      checkKeys(rec, new Set(["adapter", "sdRecipe", "files", "sample", "limits", "modes", "enhancer", "requires"]), `recipe ${recipeId}`);
-      checkKeys(eo, new Set(["recipe", "runtime", "sample", "limits", "modes", "enhancer"]), at);
+      checkKeys(rec, new Set(["adapter", "description", "tags", "sdRecipe", "files", "sample", "limits", "modes", "enhancer", "requires"]), `recipe ${recipeId}`);
+      checkKeys(eo, new Set(["recipe", "runtime", "description", "tags", "sample", "limits", "modes", "enhancer"]), at);
       const runtimeId = str(eo, "runtime", at);
       const rt = runtimes[runtimeId];
       if (!rt || rt.adapter !== "sd") throw new ConfigError(`${at}.runtime: "${runtimeId}" is not an sd runtime`);
@@ -689,6 +751,7 @@ export function parseHostConfig(raw: unknown, cfgPath: string, options: LoadOpti
         throw new ConfigError(`${at}.enhancer.family: expected "qwen", "flux3", "ideogram", or null`);
       }
       enabled[id] = {
+        ...parseMeta(rec, eo, `recipe ${recipeId}`, at),
         id,
         recipeId,
         adapter: "sd-recipe",
@@ -706,8 +769,8 @@ export function parseHostConfig(raw: unknown, cfgPath: string, options: LoadOpti
         enhancer: { family, default: bool(enhRaw, "default", `${at}.enhancer`, false) },
       } satisfies EnabledSdRecipe;
     } else if (adapter === "http") {
-      checkKeys(rec, new Set(["adapter", "binary", "files", "command", "env", "health", "protocols", "readyTimeoutMs", "requires"]), `recipe ${recipeId}`);
-      checkKeys(eo, new Set(["recipe", "binary", "devices", "devicePolicy", "command", "env", "isolation", "readyTimeoutMs"]), at);
+      checkKeys(rec, new Set(["adapter", "binary", "description", "tags", "files", "command", "env", "health", "protocols", "readyTimeoutMs", "requires"]), `recipe ${recipeId}`);
+      checkKeys(eo, new Set(["recipe", "binary", "description", "tags", "devices", "devicePolicy", "command", "env", "isolation", "readyTimeoutMs"]), at);
       const placement = parseDevicePlacement(eo, devices, at);
       const binary = str(eo, "binary", at, str(rec, "binary", `recipe ${recipeId}`));
       const binaryPath = resolveBinary(binary, binaries, rootDir, `${at}.binary`);
@@ -719,6 +782,7 @@ export function parseHostConfig(raw: unknown, cfgPath: string, options: LoadOpti
       const command = eo.command !== undefined ? strArr(eo, "command", at) : strArr(rec, "command", `recipe ${recipeId}`);
       validatePlaceholders(command, new Set(Object.keys(files)), new Set(), `recipe ${recipeId}.command`);
       enabled[id] = {
+        ...parseMeta(rec, eo, `recipe ${recipeId}`, at),
         id,
         recipeId,
         adapter: "http",
@@ -739,8 +803,8 @@ export function parseHostConfig(raw: unknown, cfgPath: string, options: LoadOpti
         readyTimeoutMs: int(eo, "readyTimeoutMs", at, int(rec, "readyTimeoutMs", `recipe ${recipeId}`, 60_000, 1), 1),
       } satisfies EnabledHttp;
     } else if (adapter === "cli") {
-      checkKeys(rec, new Set(["adapter", "binary", "files", "inputs", "outputs", "command", "env", "timeoutMs", "requires"]), `recipe ${recipeId}`);
-      checkKeys(eo, new Set(["recipe", "binary", "devices", "devicePolicy", "env", "isolation", "timeoutMs"]), at);
+      checkKeys(rec, new Set(["adapter", "binary", "description", "tags", "files", "inputs", "outputs", "command", "env", "timeoutMs", "requires"]), `recipe ${recipeId}`);
+      checkKeys(eo, new Set(["recipe", "binary", "description", "tags", "devices", "devicePolicy", "env", "isolation", "timeoutMs"]), at);
       const placement = parseDevicePlacement(eo, devices, at);
       const binary = str(eo, "binary", at, str(rec, "binary", `recipe ${recipeId}`));
       const binaryPath = resolveBinary(binary, binaries, rootDir, `${at}.binary`);
@@ -771,6 +835,7 @@ export function parseHostConfig(raw: unknown, cfgPath: string, options: LoadOpti
       const command = strArr(rec, "command", `recipe ${recipeId}`);
       validatePlaceholders(command, new Set(Object.keys(files)), new Set(Object.keys(inputs)), `recipe ${recipeId}.command`);
       enabled[id] = {
+        ...parseMeta(rec, eo, `recipe ${recipeId}`, at),
         id,
         recipeId,
         adapter: "cli",
@@ -911,19 +976,20 @@ export function loadConfig(cfgPath: string, options: LoadOptions = {}): Resolved
  */
 export function canServeChat(e: EnabledEntry | undefined): e is EnabledLlama | EnabledLlamaRouterModel | EnabledHttp {
   if (!e) return false;
-  if (e.adapter === "llama") return true;
+  if (e.adapter === "llama") return !e.embeddings;
   if (e.adapter === "llama-router-model") return e.capabilities.chat;
   if (e.adapter === "http") return e.protocols.includes("openai-chat");
   return false;
 }
 
 /**
- * Whether an enabled entry can answer `/v1/embeddings`. llama and router entries are accepted as
- * before (the operator must still start them with `--embeddings`); http entries must declare the protocol.
+ * Whether an enabled entry can answer `/v1/embeddings`: a llama entry started with `embeddings: true`,
+ * a router model with `capabilities.embeddings`, or an http entry declaring the protocol.
  */
 export function canServeEmbeddings(e: EnabledEntry | undefined): e is EnabledLlama | EnabledLlamaRouterModel | EnabledHttp {
   if (!e) return false;
-  if (e.adapter === "llama" || e.adapter === "llama-router-model") return true;
+  if (e.adapter === "llama") return e.embeddings;
+  if (e.adapter === "llama-router-model") return e.capabilities.embeddings === true;
   if (e.adapter === "http") return e.protocols.includes("openai-embeddings");
   return false;
 }
@@ -945,6 +1011,7 @@ export function llamaArgs(e: EnabledLlama, slotDir: string): string[] {
   }
   args.push("--ctx-checkpoints", String(e.ctxCheckpoints));
   if (e.slots.persist !== "none") args.push("--slot-save-path", slotDir);
+  if (e.embeddings) args.push("--embeddings");
   args.push("--no-webui", ...e.args);
   return args;
 }
@@ -958,6 +1025,8 @@ export function routerIni(cfg: ResolvedConfig, runtimeId: string): string {
   for (const m of routerModels(cfg, runtimeId)) {
     lines.push("", `[${m.id}]`, `model = ${m.model}`, `ctx-size = ${m.ctxSize}`);
     if (m.mmproj) lines.push(`mmproj = ${m.mmproj}`);
+    if (m.capabilities.embeddings) lines.push("embeddings = true");
+    lines.push(...iniLinesFromArgs(m.args, `enable.${m.id}.args`));
   }
   return lines.join("\n") + "\n";
 }
@@ -1027,6 +1096,40 @@ export function slotFingerprint(e: EnabledLlama, args: string[]): string {
   for (const f of [e.model, e.mmproj, e.binaryPath]) if (f) h.update(fileIdentity(f) + "\n");
   h.update(args.join("\u0000"));
   return h.digest("hex").slice(0, 16);
+}
+
+/**
+ * Non-fatal configuration diagnostics for `modelctl check`: entries nothing can reach, roles that
+ * share a target with a chat alias, and devices without a home. None of these break startup.
+ */
+export function configDiagnostics(cfg: ResolvedConfig): string[] {
+  const out: string[] = [];
+  const ep = cfg.endpoints;
+  const reachable = new Set<string>([
+    ...Object.values(ep.openai.chat),
+    ...Object.values(ep.openai.embeddings),
+    ...Object.values(ep.openai.stt),
+    ...Object.values(ep.openai.tts),
+    ...Object.values(ep.openai.images),
+    ...Object.values(ep.upstream),
+    ...Object.values(ep.roles),
+  ]);
+  for (const e of Object.values(cfg.enabled)) {
+    if (reachable.has(e.id)) continue;
+    if (e.adapter === "sd-recipe") continue; // reachable through its sd runtime's upstream binding
+    if (e.adapter === "cli") continue; // reachable through /v1/cli
+    const hint = canServeChat(e) ? "is chat-capable but has no endpoints.openai.chat binding and no role" : "has no endpoints binding (nothing can reach it)";
+    out.push(`enabled "${e.id}" ${hint} (run: npm run setup -- recipes publish ${e.id} --chat <public-id>)`);
+  }
+  const chatTargets = new Map<string, string[]>();
+  for (const [alias, target] of Object.entries(ep.openai.chat)) chatTargets.set(target, [...(chatTargets.get(target) ?? []), alias]);
+  for (const [role, target] of Object.entries(ep.roles)) {
+    if (!chatTargets.has(target)) out.push(`role "${role}" -> "${target}" has no endpoints.openai.chat binding; clients that resolve roles to model IDs cannot call it`);
+  }
+  for (const [target, aliases] of chatTargets) {
+    if (aliases.length > 1) out.push(`chat aliases ${aliases.map((a) => `"${a}"`).join(", ")} all resolve to "${target}"`);
+  }
+  return out;
 }
 
 /** Detect overlapping CPU core ranges between CPU devices and GPU profiles using CPU experts. */

@@ -277,6 +277,7 @@ All recipes share these common fields:
 - `adapter`: `"llama" | "llama-router-model" | "sd-recipe" | "http" | "cli"`
 - `files`: map of logical file keys → `ModelRef` (`"hf://org/repo/exact-file"`, `{ "source": "...", "revision": "...", "companions": [...], "name": "..." }`, or absolute local path in private recipes).
 - `requires` *(optional)*: list of other recipe keys needed by this recipe.
+- `description` *(optional string)* and `tags` *(optional string[])*: discovery metadata surfaced on `GET /v1/models` and `GET /api` records. `enable.<id>` may override either.
 
 ### 5.1 `llama` (Single-Model `llama-server`)
 
@@ -304,6 +305,8 @@ All recipes share these common fields:
   }
 }
 ```
+
+`embeddings: true` (recipe or `enable.<id>`) starts the server with `--embeddings`: the entry then serves `/v1/embeddings` only and is refused as a chat or role target (`--embeddings` is an owned flag and may not appear in `args`).
 
 **Slot & KV persistence options (overridable in `host.json` under `enable.<id>.slots`):**
 - `count`: integer ≥ 1 (default `1`).
@@ -343,6 +346,8 @@ All recipes share these common fields:
 Attached in `host.json` with `"runtime": "<llama-router-id>"` and `"residency": "pinned" | "swap"`.
 - Multiple `llama-router` runtimes may exist on different devices (e.g., `audio-cpu` on `cpu` and `pe-gpu1` on `gpu1`).
 - Each router runs with `--no-models-autoload --models-max 0`; `model-service` controls load/unload explicitly so pinned models are never evicted.
+- `capabilities.embeddings: true` writes `embeddings = true` into the model's preset section (and makes it an `endpoints.openai.embeddings` target). `args` (recipe or `enable.<id>`, e.g. `["--flash-attn", "on", "--no-mmap"]`) are translated into per-model preset keys (`flash-attn = on`, `no-mmap = true`); owned flags and bare values are refused.
+- A `llama` recipe may be attached to a `llama-router` runtime (`enable.<id>.runtime`): `files`, `context` (as `ctxSize`), `embeddings`, `description`/`tags`, and `args` carry over; `env` and `thinking` cannot be expressed per model in a preset and are refused.
 
 ### 5.3 `sd-recipe` (Diffusion Recipe Inside an `sd` Runtime)
 
@@ -467,7 +472,9 @@ The `endpoints` block decouples public API names from internal enabled recipe ID
 - `endpoints.openai.images`: OpenAI `POST /v1/images/generations` bindings → enabled `sd-recipe` IDs (listed in `GET /v1/models` with `capabilities: ["image_generation"]`). Accepts `prompt` (required), `model` (defaults to first binding), `n` (1–16), `size` (`"auto"` or `"<W>x<H>"` within recipe `limits.maxPixels`), `response_format` (`"b64_json"` default or `"url"`), optional `seed` extension, and optional `Idempotency-Key` header; delegates synchronously to `/api/tasks`.
 - Runtime discovery: `GET /` and `GET /api` return a compact JSON index of live routes, capabilities, and `X-Client-Id` exclusivity metadata; `GET /openapi.json` serves an OpenAPI 3.1.0 schema populated with the active config's model and recipe IDs.
 - `endpoints.upstream`: maps `/upstream/<name>/*` → enabled `runtime` or `http`/`llama` IDs (acquires scheduler lease, loads engine if needed, proxies raw HTTP).
-- `endpoints.roles`: optional metadata hints advertised via `GET /api/registry` (e.g., `judge`, `ground`).
+- `endpoints.roles`: app-specific role hints (e.g., `judge`, `enhance:qwen-t2i`) advertised via `GET /api/registry`; every target must be an enabled chat-capable entry (same predicate as `endpoints.openai.chat`). `npm run setup -- check` warns when a role target has no chat alias.
+- `GET /api/registry` lists standalone `llama` entries under `profiles` and router-hosted models under `routerModels` (`id`, `runtime`, `devices`, `residency`, `chat`, `embeddings`, `context`, `unavailable`).
+- `npm run setup -- recipes publish <entry> --chat <public-id>` (or `--embeddings|--stt|--tts|--images`) writes one `endpoints.openai.*` binding without touching `enable`; `--force` re-points an id that already maps elsewhere; `recipes unpublish <public-id>` removes it.
 - Single-step async tasks (`POST /api/tasks`) execute any enabled `sd-recipe` or `cli` recipe with durable SQLite state, idempotency keys, blob inputs/outputs, and `sessionId` eager return.
 - **Future extensibility (no breaking changes):** Multi-step server-side DAGs (`POST /api/dags`) can be added later as a purely additive module layered over `Scheduler` (which retains internal `deps?: string[]`), `Blobs`, and `Store`.
 

@@ -10,7 +10,7 @@ import { parseHostConfig } from "./config/loader.ts";
 import { LocalEngineManager } from "./engines/manager.ts";
 import type { GpuProbe } from "./engines/nvidia.ts";
 import { Gateway } from "./gateway.ts";
-import { createHttpServer, guard } from "./http.ts";
+import { createHttpServer, guard, registryView } from "./http.ts";
 import { Images } from "./images.ts";
 import { noopLog } from "./log.ts";
 import { Scheduler } from "./scheduler/index.ts";
@@ -77,7 +77,10 @@ describe("HTTP end-to-end (chat, exclusivity, audio, blobs, sd+cli tasks, upstre
 
       const recipesDir = join(tmp, "recipes");
       mkdirSync(join(recipesDir, "t"), { recursive: true });
-      writeFileSync(join(recipesDir, "t/chat.json"), JSON.stringify({ adapter: "llama", binary: "llama", name: "Chat", files: { model: mChat }, context: 8192 }));
+      writeFileSync(
+        join(recipesDir, "t/chat.json"),
+        JSON.stringify({ adapter: "llama", binary: "llama", name: "Chat", description: "General chat", tags: ["general"], files: { model: mChat }, context: 8192 }),
+      );
       writeFileSync(
         join(recipesDir, "t/audio.json"),
         JSON.stringify({
@@ -255,7 +258,7 @@ describe("HTTP end-to-end (chat, exclusivity, audio, blobs, sd+cli tasks, upstre
           },
           enable: {
             qwen: { recipe: "t/chat", devices: ["gpu0"], slots: { count: 2, window: "shared", sideReserve: 1024, routing: "tools-on-0", persist: { slot: 0, skipIfClean: true } } },
-            medgemma: { recipe: "t/chat", devices: ["gpu0"], slots: { count: 1 } },
+            medgemma: { recipe: "t/chat", devices: ["gpu0"], slots: { count: 1 }, description: "Medical specialist", tags: ["medical", "consult"] },
             "demo-sd": { recipe: "t/sd", runtime: "sd-main" },
             lfm3: { recipe: "t/audio", runtime: "audio-cpu", residency: "pinned" },
             upscale: { recipe: "t/cli", devices: ["gpu0"] },
@@ -308,8 +311,16 @@ describe("HTTP end-to-end (chat, exclusivity, audio, blobs, sd+cli tasks, upstre
         assert.ok(rootIndex.routes.some((r) => r.method === "POST" && r.path === "/v1/images/generations"));
         assert.ok(rootIndex.routes.some((r) => r.method === "POST" && r.path === "/api/tasks"));
 
-        const apiIdx = (await (await fetch(`${base}/api`)).json()) as { service: string };
+        const apiIdx = (await (await fetch(`${base}/api`)).json()) as {
+          service: string;
+          capabilities: { openai: { chat: { id: string; description?: string; tags: string[] }[] } };
+        };
         assert.equal(apiIdx.service, "model-service");
+        // Discovery metadata: recipe values with enable overrides.
+        assert.deepEqual(
+          apiIdx.capabilities.openai.chat.map((m) => [m.id, m.description, m.tags]),
+          [["qwen-chat", "General chat", ["general"]], ["medgemma-chat", "Medical specialist", ["medical", "consult"]]],
+        );
 
         const oas = (await (await fetch(`${base}/openapi.json`)).json()) as {
           openapi: string;
@@ -323,12 +334,28 @@ describe("HTTP end-to-end (chat, exclusivity, audio, blobs, sd+cli tasks, upstre
         assert.match("qwen-chat:batch", new RegExp(chatModelSchema.pattern));
         assert.doesNotMatch("qwen-chat:urgent", new RegExp(chatModelSchema.pattern));
 
-        const reg = (await (await fetch(`${base}/api/registry`)).json()) as { schemaVersion: number; recipes: { id: string }[] };
+        const reg = (await (await fetch(`${base}/api/registry`)).json()) as {
+          schemaVersion: number;
+          recipes: { id: string }[];
+          profiles: { id: string }[];
+          routerModels: { id: string; runtime: string; devices: string[]; residency: string; chat: boolean; unavailable: string | null }[];
+        };
         assert.equal(reg.schemaVersion, 2);
         assert.equal(reg.recipes[0]!.id, "demo-sd");
+        // Router-hosted models are listed next to standalone profiles with their runtime's devices.
+        assert.deepEqual(reg.profiles.map((p) => p.id), ["qwen", "medgemma"]);
+        assert.deepEqual(reg.routerModels, [
+          { id: "lfm3", runtime: "audio-cpu", devices: ["cpu"], residency: "pinned", chat: false, embeddings: false, context: 4096, unavailable: null },
+        ]);
+        assert.equal(registryView(cfg, new Map([["lfm3", "missing weights"]])).routerModels[0]!.unavailable, "missing weights");
+        assert.equal(registryView(cfg, new Map([["runtime:audio-cpu", "no binary"]])).routerModels[0]!.unavailable, "no binary");
 
-        const models = (await (await fetch(`${base}/v1/models`)).json()) as { data: { id: string; capabilities?: string[] }[] };
+        const models = (await (await fetch(`${base}/v1/models`)).json()) as { data: { id: string; capabilities?: string[]; description?: string; tags?: string[] }[] };
         assert.deepEqual(models.data.map((m) => m.id).sort(), ["demo-sd", "lfm3", "medgemma-chat", "qwen-chat"]);
+        assert.deepEqual(
+          models.data.filter((m) => m.capabilities?.includes("chat")).map((m) => [m.id, m.description, m.tags]),
+          [["qwen-chat", "General chat", ["general"]], ["medgemma-chat", "Medical specialist", ["medical", "consult"]]],
+        );
         const imgModel = models.data.find((m) => m.id === "demo-sd");
         assert.deepEqual(imgModel?.capabilities, ["image_generation"]);
         assert.deepEqual(models.data.find((m) => m.id === "qwen-chat")?.capabilities, ["chat"]);

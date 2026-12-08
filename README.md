@@ -71,6 +71,8 @@ npm run setup -- hf                # create or sync tools/hf/.venv via uv
 npm run setup -- check             # offline preflight: config, hf, nvidia-smi, binaries, models, systemd diff
 npm run setup -- recipes           # list enabled recipes and available templates
 npm run setup -- recipes enable pe-vl --recipe pe/qwen-vl-8b --devices gpu1,gpu0 --device-policy first-configured
+npm run setup -- recipes publish pe-vl --chat pe      # bind an enabled entry under a public model id
+npm run setup -- recipes unpublish pe                 # remove that binding (entry stays enabled)
 npm run setup -- recipes disable pe-vl
 npm run setup -- systemd --show    # print generated model-service.service unit
 npm run setup -- systemd --diff    # diff installed unit vs current config/.env
@@ -92,16 +94,19 @@ journalctl --user -u model-service -f
 
 ### Adding new recipes
 
-1. Add a template under `recipes/` (shared) or `recipes.local/` (gitignored local), or pick an existing template from `npm run setup -- recipes`.
-2. Make sure you have a private host config: `npm run setup -- init` and set `MODEL_SERVICE_CONFIG=config/host.local.json` in `.env`. (`npm run setup -- recipes enable/disable` refuses to edit tracked `config/host.json`.)
-3. Enable the recipe (`npm run setup -- recipes enable ...` or edit `config/host.local.json` directly).
+1. Add a template under `recipes/` (shared) or `recipes.local/` (gitignored local), or pick an existing template from `npm run setup -- recipes`. Give it a `description` and `tags` so clients can pick it from `GET /v1/models`.
+2. Make sure you have a private host config: `npm run setup -- init` and set `MODEL_SERVICE_CONFIG=config/host.local.json` in `.env`. (`npm run setup -- recipes enable/disable/publish` refuse to edit tracked `config/host.json`.)
+3. Enable the recipe (`npm run setup -- recipes enable ...` or edit `config/host.local.json` directly). A standalone `llama` entry is published under its own id by default (`--model-id` renames it, `--internal` skips it); router models, `http`, and `sd-recipe` entries are published explicitly with `recipes publish <id> --chat <public-id>` (or `--embeddings`, `--stt`, `--tts`, `--images`). An existing `enable.<id>` is never overwritten without `--force`.
 4. Stop the service, install missing model files, and start it again:
 
 ```bash
 systemctl --user stop model-service
 npm run models -- install
 systemctl --user start model-service
+curl -s http://127.0.0.1:8095/v1/models | jq '.data[] | {id, description, tags, available}'
 ```
+
+`npm run setup -- check` prints non-fatal endpoint hints: chat-capable entries nobody can reach, `endpoints.roles` targets without a chat alias, and alias groups that share one entry. Re-point an alias (for example `medical`) to another entry with `recipes publish <entry> --chat medical --force`; clients keep calling `medical`.
 
 ### Updating `model-service` configuration or `.env`
 
@@ -128,6 +133,33 @@ Explore the live server at any time without reading source code:
 ### Agent harnesses (OpenCode, Hermes, etc.)
 
 Give agent clients [AGENTS.client.md](AGENTS.client.md) so they discover the API cleanly and send a consistent per-session `X-Client-Id`. To isolate multiple instances of the same harness while letting each instance's child tools share its lock, launch each instance with a unique `MODEL_SERVICE_CLIENT_ID` (for example `MODEL_SERVICE_CLIENT_ID="opencode-$$" exec opencode "$@"`) and configure the provider's custom headers to send `X-Client-Id` from that variable.
+
+`npm run modelctl -- clients` prints ready-made Hermes, pi, and OpenCode provider blocks from the live `GET /v1/models` list (chat-capable models only, with their descriptions).
+
+### Multiple models in OpenCode
+
+One provider, several models, one `X-Client-Id`. Keep the primary model as the default and add a specialist (here `medgemma-2-26b-a4b`, published as the alias `medical`) as a second entry plus an `:interactive` variant for side consults:
+
+```jsonc
+// ~/.config/opencode/opencode.jsonc
+{
+  "provider": {
+    "model-service": {
+      "npm": "@ai-sdk/openai-compatible",
+      "name": "model-service",
+      "options": { "baseURL": "http://127.0.0.1:8095/v1", "timeout": false, "headers": { "X-Client-Id": "opencode" } },
+      "models": {
+        "qwen3.8-27b": { "name": "Qwen3.8 27B", "limit": { "context": 65536, "output": 16384 } },
+        "medical": { "name": "MedGemma", "limit": { "context": 32768, "output": 8192 } },
+        "medical:interactive": { "name": "MedGemma (consult)", "limit": { "context": 32768, "output": 8192 } }
+      }
+    }
+  }
+}
+```
+
+- Selecting `medical` makes it the model the GPU returns to when idle (class `chat`); selecting `medical:interactive` swaps the GPU for that request and returns to Qwen afterwards. Both models share the same `X-Client-Id`, so the swap never trips single-client exclusivity.
+- Placement trade-off: a specialist placed on `gpu0` next to the primary model swaps it out (15–60 s each way); a small specialist attached to the `aux` router on a second GPU runs alongside it with no swap.
 
 ## Other commands
 

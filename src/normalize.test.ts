@@ -27,6 +27,8 @@ function llamaEntry(patch: Partial<EnabledLlama> = {}): EnabledLlama {
     input: ["text", "image"],
     tools: true,
     thinking: { budgetTokens: 1024, budgetMessage: "\nStop.\n" },
+    embeddings: false,
+    tags: [],
     ...patch,
   };
 }
