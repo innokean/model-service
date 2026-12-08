@@ -626,6 +626,11 @@ describe("GPU process attribution", () => {
         cgroup:
           "0::/user.slice/user-1000.slice/user@1000.service/user.slice/libpod-fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210.scope/container\n",
       },
+      41: {
+        pgid: 41,
+        cgroup:
+          "0::/user.slice/libpod-fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210/container\n",
+      },
     };
     const read = {
       pgidOf: (pid: number) => procs[pid]?.pgid ?? null,
@@ -644,7 +649,12 @@ describe("GPU process attribution", () => {
     assert.equal(
       ownsPid(null, 10, read),
       false,
-      "without an own engine every GPU process is foreign",
+      "without an own engine every live GPU process is foreign",
+    );
+    assert.equal(
+      ownsPid(null, 99, read),
+      true,
+      "a vanished pid is not treated as foreign during checkFree",
     );
 
     const scope = {
@@ -659,18 +669,12 @@ describe("GPU process attribution", () => {
     assert.equal(ownsPid(docker, 31, read), true, "cgroupfs driver");
     assert.equal(ownsPid(docker, 40, read), false, "another container");
     assert.equal(ownsPid(docker, 20, read), false);
-    assert.equal(
-      ownsPid(
-        {
-          kind: "cgroup",
-          needle:
-            "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210",
-        },
-        40,
-        read,
-      ),
-      true,
-      "podman",
-    );
+    const podman = {
+      kind: "cgroup",
+      needle:
+        "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210",
+    } as const;
+    assert.equal(ownsPid(podman, 40, read), true, "podman systemd cgroup");
+    assert.equal(ownsPid(podman, 41, read), true, "podman cgroupfs without .scope");
   });
 });

@@ -151,8 +151,10 @@ describe("online reload", () => {
       current,
       load: async () => next(),
       scheduler: {
-        applyConfig: async (c) => {
+        applyConfig: async (c, beforePump) => {
           applied.push(`scheduler:${c.configPath}`);
+          beforePump?.();
+          applied.push(`pump:avail=${!unavailable.has("stale")}`);
           return { restarted: ["llama:qwen3.8"] };
         },
       },
@@ -196,6 +198,7 @@ describe("online reload", () => {
     assert.deepEqual(applied, [
       "scheduler:reload-test.json",
       "gateway:reload-test.json",
+      "pump:avail=true",
     ]);
     assert.notEqual(reloader.config, current);
     assert.equal(

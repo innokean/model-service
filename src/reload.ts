@@ -53,7 +53,7 @@ export function computeUnavailable(cfg: ResolvedConfig): Map<string, string> {
 export class Reloader {
   private current: ResolvedConfig;
   private readonly load: () => Promise<ResolvedConfig>;
-  private readonly scheduler: { applyConfig(next: ResolvedConfig): Promise<{ restarted: string[] }> };
+  private readonly scheduler: { applyConfig(next: ResolvedConfig, beforePump?: () => void): Promise<{ restarted: string[] }> };
   private readonly components: Reloadable[];
   private readonly unavailable: Map<string, string>;
   private readonly log: Log;
@@ -63,8 +63,8 @@ export class Reloader {
     current: ResolvedConfig;
     /** Parses the config file (and resolves GPU selectors) without touching running state; may throw. */
     load: () => Promise<ResolvedConfig>;
-    scheduler: { applyConfig(next: ResolvedConfig): Promise<{ restarted: string[] }> };
-    /** Applied after the scheduler, in order; main also swaps the HTTP layer's config here. */
+    scheduler: { applyConfig(next: ResolvedConfig, beforePump?: () => void): Promise<{ restarted: string[] }> };
+    /** Applied after stopping stale engines and before the scheduler pumps against `next`. */
     components: Reloadable[];
     unavailable: Map<string, string>;
     log: Log;
@@ -107,10 +107,16 @@ export class Reloader {
 
     const unavailable = computeUnavailable(next);
     const warnings = cpuOverlaps(next);
-    const { restarted } = await this.scheduler.applyConfig(next);
-    for (const c of this.components) c.applyConfig(next);
-    this.unavailable.clear();
-    for (const [k, v] of unavailable) this.unavailable.set(k, v);
+    let swapped = false;
+    const swap = () => {
+      if (swapped) return;
+      swapped = true;
+      for (const c of this.components) c.applyConfig(next);
+      this.unavailable.clear();
+      for (const [k, v] of unavailable) this.unavailable.set(k, v);
+    };
+    const { restarted } = await this.scheduler.applyConfig(next, swap);
+    swap();
     this.current = next;
 
     for (const [id, reason] of unavailable) this.log("config.unavailable", { id, reason });

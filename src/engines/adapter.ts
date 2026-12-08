@@ -133,7 +133,7 @@ export function ownsPid(
   pid: number,
   read = { pgidOf, cgroupOf },
 ): boolean {
-  if (!marker) return false;
+  if (!marker) return read.pgidOf(pid) === null;
   if (marker.kind === "pgid") {
     const pgid = read.pgidOf(pid);
     return pgid === null || pgid === marker.pgid;
@@ -146,7 +146,10 @@ export function ownsPid(
       line
         .split("/")
         .some(
-          (seg) => seg === marker.needle || seg.includes(`-${marker.needle}.`),
+          (seg) =>
+            seg === marker.needle ||
+            seg.endsWith(`-${marker.needle}`) ||
+            seg.includes(`-${marker.needle}.`),
         ),
     );
 }
@@ -246,7 +249,15 @@ export async function spawnAndWait(
         `${o.name} exited during startup (${exitReason}):\n${logTail(logFile)}`,
       );
     }
-    if (await o.ready(o.baseUrl).catch(() => false)) return { rec, exited };
+    if (await o.ready(o.baseUrl).catch(() => false)) {
+      if (rec.container) {
+        // Resolve the container ID while the --rm container is still alive so verifyFreed can
+        // attribute any lingering GPU PIDs after `stop` removes it.
+        await ownerMarker(rec);
+        if (rec.container.id) ctx.store.putEngine(o.key, o.deviceIds, rec);
+      }
+      return { rec, exited };
+    }
     await sleep(backoffDelay(attempt++, schedule));
   }
   await stopIsolated(rec).catch(() => {});

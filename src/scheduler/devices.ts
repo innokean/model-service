@@ -68,6 +68,7 @@ export class DevicePool {
   private readonly engines: EngineManager;
   private readonly log: Log;
   private readonly stoppingInsts = new WeakSet<Instance>();
+  private readonly stoppingPromises = new WeakMap<Instance, Promise<Record<string, number>>>();
   onChange: (devices: string[]) => void = () => {};
 
   constructor(cfg: ResolvedConfig, engines: EngineManager, log: Log) {
@@ -225,7 +226,7 @@ export class DevicePool {
     });
   }
 
-  /** Stop an instance currently resident on a device (used by drain and shutdown). */
+  /** Stop an instance currently resident on a device (used by drain, reload, and shutdown). */
   async stopDevice(deviceId: string, save = true): Promise<Record<string, number>> {
     const s = this.slots.get(deviceId);
     if (!s) return {};
@@ -235,13 +236,16 @@ export class DevicePool {
       return {};
     }
     const inst = s.instance;
+    const inflight = this.stoppingPromises.get(inst);
+    if (inflight) return inflight;
     const owned = inst.devices.map((id) => this.slots.get(id)!).filter((x) => x.instance === inst);
     for (const o of owned) o.transitioning = true;
-    try {
-      return await this.stopInstanceInternal(inst, save);
-    } finally {
+    const p = this.stopInstanceInternal(inst, save).finally(() => {
       for (const o of owned) o.transitioning = false;
-    }
+      this.stoppingPromises.delete(inst);
+    });
+    this.stoppingPromises.set(inst, p);
+    return p;
   }
 
   private async stopInstanceInternal(inst: Instance, save: boolean): Promise<Record<string, number>> {

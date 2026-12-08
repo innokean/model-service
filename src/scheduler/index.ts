@@ -439,6 +439,14 @@ export class Scheduler {
     }
   }
 
+  private clearWaitTimers(deviceId: string) {
+    for (const key of [...this.timers.keys()]) {
+      if (key.startsWith("wait:") && key.slice(5).split("+").includes(deviceId)) {
+        this.clearTimer(key);
+      }
+    }
+  }
+
   private setTimer(key: string, ms: number, fn: () => void) {
     this.clearTimer(key);
     this.timers.set(
@@ -506,9 +514,11 @@ export class Scheduler {
       if (!ran) break;
     }
 
-    // If an empty device failed every return target, block it rather than spinning silently.
+    // If an empty device has configured return target(s) (home/fallback) and every one failed,
+    // block it rather than spinning silently. A no-home device stays empty and usable for other models.
     for (const d of this.devs.values()) {
-      if (d.slot.available && !d.slot.transitioning && d.slot.currentKey === null && d.failedKeys.size > 0 && this.returnTarget(d) === null) {
+      const hasConfiguredTarget = this.targetKey(d.slot.spec.home) !== null || this.targetKey(d.slot.spec.fallback) !== null;
+      if (d.slot.available && !d.slot.transitioning && d.slot.currentKey === null && hasConfiguredTarget && d.failedKeys.size > 0 && this.returnTarget(d) === null) {
         this.pool.block(d.slot, `no return target could start (${[...d.failedKeys].join(", ")})`);
         this.rejectWaitingOn(d.slot.id, new RejectedError(503, `${d.slot.id} is blocked: ${d.slot.blockedReason}`));
       }
@@ -623,55 +633,98 @@ export class Scheduler {
   /**
    * Online reload. Engines whose launch fingerprint changed (or whose entry disappeared) are drained
    * and stopped first, so no request ever runs against an engine that does not match the config it
-   * is resolved from; everything else keeps running. Returns the engine keys that were stopped.
+   * is resolved from; everything else keeps running. `beforePump` runs after stopping stale engines
+   * and before scheduling resumes, so callers can swap component configs and availability maps first.
    */
-  async applyConfig(next: ResolvedConfig): Promise<{ restarted: string[] }> {
+  async applyConfig(next: ResolvedConfig, beforePump?: () => void): Promise<{ restarted: string[] }> {
     const isStale = (key: string | null) => key !== null && launchFingerprint(this.cfg, key) !== launchFingerprint(next, key);
     const stale = new Set<string>();
-    const staleDevices = [...this.devs.values()].filter((d) => isStale(d.slot.currentKey));
-    for (const d of staleDevices) d.reloading = true;
-    await Promise.all(
-      staleDevices.map(async (d) => {
-        this.clearTimer(`wait:${d.slot.id}`);
-        const deadline = this.now() + this.cfg.policy.timeouts.drainTimeoutMs;
-        while ((d.running.size > 0 || d.slot.transitioning) && this.now() < deadline) await sleep(50);
-        if (d.running.size > 0) this.log("scheduler.reload_timeout", { device: d.slot.id, key: d.slot.currentKey, running: [...d.running.values()] });
-        while (d.slot.transitioning) await sleep(50);
-        // A switch that completed meanwhile may have landed an engine the new config keeps.
-        const key = d.slot.currentKey;
-        if (!isStale(key)) return;
-        stale.add(key!);
-        await this.pool.stopDevice(d.slot.id, true);
-        this.log("scheduler.reload_stopped", { device: d.slot.id, key });
-      }),
-    );
-
-    this.cfg = next;
-    this.pool.applyConfig(next);
-    this.exclusivity.setPolicy(next.policy.exclusivity);
-
-    const resolves = (key: string) => {
-      try {
-        return this.resolveKey(key);
-      } catch {
-        return null;
+    const paused = new Set<DeviceRuntime>();
+    try {
+      for (;;) {
+        const batch = [...this.devs.values()].filter(
+          (d) => !paused.has(d) && (isStale(d.slot.currentKey) || d.slot.transitioning),
+        );
+        if (!batch.length) break;
+        for (const d of batch) {
+          d.reloading = true;
+          paused.add(d);
+        }
+        await Promise.all(
+          batch.map(async (d) => {
+            this.clearWaitTimers(d.slot.id);
+            const deadline = this.now() + this.cfg.policy.timeouts.drainTimeoutMs;
+            while ((d.running.size > 0 || d.slot.transitioning) && this.now() < deadline) await sleep(50);
+            if (d.running.size > 0) this.log("scheduler.reload_timeout", { device: d.slot.id, key: d.slot.currentKey, running: [...d.running.values()] });
+            while (d.slot.transitioning) await sleep(50);
+          }),
+        );
+        const stoppedInsts = new Set<Instance>();
+        const toStop: { dev: DeviceRuntime; key: string }[] = [];
+        for (const d of paused) {
+          const key = d.slot.currentKey;
+          if (!isStale(key)) continue;
+          const inst = d.slot.instance;
+          if (inst) {
+            if (stoppedInsts.has(inst)) continue;
+            stoppedInsts.add(inst);
+          }
+          toStop.push({ dev: d, key: key! });
+        }
+        await Promise.all(
+          toStop.map(async ({ dev, key }) => {
+            stale.add(key);
+            await this.pool.stopDevice(dev.slot.id, true);
+            this.log("scheduler.reload_stopped", { device: dev.slot.id, key });
+          }),
+        );
       }
-    };
-    for (const d of this.devs.values()) {
-      if (d.lastChat && !resolves(d.lastChat.key)) d.lastChat = null;
-      if (d.eager && !resolves(d.eager.key)) d.eager = null;
-      if (d.prewarm && !resolves(d.prewarm.key)) d.prewarm = null;
-      d.failedKeys.clear();
-    }
-    for (const [sid, s] of this.sessionKeys) if (!resolves(s.key)) this.sessionKeys.delete(sid);
-    for (const t of [...this.tasks.values()]) {
-      if (t.state !== "ready" && t.state !== "blocked") continue;
-      const r = resolves(t.spec.key);
-      if (!r || r.devices.join() !== t.devices.join() || !r.lanes.includes(t.lane)) {
-        this.finish(t, "failed", new RejectedError(503, `${t.spec.key} was removed or moved by a configuration reload; retry`, 1000));
+
+      this.cfg = next;
+      this.pool.applyConfig(next);
+      this.exclusivity.setPolicy(next.policy.exclusivity);
+      beforePump?.();
+
+      const resolves = (key: string) => {
+        try {
+          return this.resolveKey(key);
+        } catch {
+          return null;
+        }
+      };
+      for (const d of this.devs.values()) {
+        const lc = d.lastChat ? resolves(d.lastChat.key) : null;
+        if (d.lastChat && (!lc || !lc.devices.includes(d.slot.id))) d.lastChat = null;
+        const eg = d.eager ? resolves(d.eager.key) : null;
+        if (d.eager) {
+          if (!eg || !eg.devices.includes(d.slot.id)) d.eager = null;
+          else d.eager = { ...d.eager, devices: eg.devices };
+        }
+        const pw = d.prewarm ? resolves(d.prewarm.key) : null;
+        if (d.prewarm) {
+          if (!pw || !pw.devices.includes(d.slot.id)) d.prewarm = null;
+          else d.prewarm = { ...d.prewarm, devices: pw.devices };
+        }
+        d.failedKeys.clear();
+        if (d.slot.state === "blocked" && !d.slot.drained && d.slot.blockedReason?.startsWith("no return target")) {
+          this.pool.unblock(d.slot);
+        }
       }
+      for (const [sid, s] of this.sessionKeys) {
+        const r = resolves(s.key);
+        if (!r) this.sessionKeys.delete(sid);
+        else this.sessionKeys.set(sid, { key: s.key, devices: r.devices });
+      }
+      for (const t of [...this.tasks.values()]) {
+        if (t.state !== "ready" && t.state !== "blocked") continue;
+        const r = resolves(t.spec.key);
+        if (!r || r.devices.join() !== t.devices.join() || !r.lanes.includes(t.lane)) {
+          this.finish(t, "failed", new RejectedError(503, `${t.spec.key} was removed or moved by a configuration reload; retry`, 1000));
+        }
+      }
+    } finally {
+      for (const d of paused) d.reloading = false;
     }
-    for (const d of staleDevices) d.reloading = false;
     this.pump();
     return { restarted: [...stale] };
   }

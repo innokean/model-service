@@ -447,7 +447,7 @@ client ─POST /api/tasks {kind, recipe, inputs, idempotencyKey}─▶
         │
         ▼
 client ─GET /api/tasks/{id}─▶ state, outputs (blob hashes)
-client ─POST /api/tasks/{id}/wait─▶ blocks until done or timeout
+client ─GET /api/tasks/{id}/wait─▶ blocks until done or timeout
 client ─POST /api/tasks/{id}/ack─▶ record deleted; GC otherwise after retention
 ```
 

@@ -21,15 +21,17 @@ class FakeEngines implements EngineManager {
   >();
   foreignOn = new Map<string, number[]>();
   failStarts = new Set<string>();
+  startGate: ((key: string) => Promise<void>) | null = null;
   savedTokens = 512;
 
-  private readonly cfg: ResolvedConfig;
+  cfg: ResolvedConfig;
   constructor(cfg: ResolvedConfig) {
     this.cfg = cfg;
   }
 
   async start(key: string): Promise<Instance> {
     this.events.push(`start:${key}`);
+    if (this.startGate) await this.startGate(key);
     if (this.failStarts.has(key)) throw new Error(`boom starting ${key}`);
     const colon = key.indexOf(":");
     const kindRaw = key.slice(0, colon);
@@ -599,5 +601,124 @@ describe("Scheduler runtime (multi-device, exclusivity, CLI, prewarm, watchdogs)
     l2.release({ chat: { toolCalls: false } });
 
     await sched.shutdown();
+  });
+
+  it("does not block a no-home device when an on-demand engine fails to start", async () => {
+    const cfg = makeConfig("single-client", (raw) => {
+      delete raw.devices.gpu0.home;
+      raw.devices.gpu0.idleUnloadMs = 150;
+    });
+    const engines = new FakeEngines(cfg);
+    engines.failStarts.add("llama:qwen3.8");
+    const sched = new Scheduler(cfg, engines, noopLog);
+    sched.start();
+
+    await assert.rejects(
+      () => sched.enqueue({ key: "llama:qwen3.8", cls: "chat", lane: "0", client: "opencode" }).granted,
+      /failed to start/,
+    );
+    const gpu0 = sched.status().devices.find((d) => d.device === "gpu0")!;
+    assert.equal(gpu0.state, "empty", "a failed on-demand start must not block a no-home device");
+
+    // Another healthy engine on the same device still runs normally.
+    const l = await sched.enqueue({ key: "runtime:sd-main", cls: "interactive", client: "opencode" }).granted;
+    assert.equal(l.instance!.key, "runtime:sd-main");
+    l.release();
+
+    await sched.shutdown();
+  });
+
+  it("handles multi-device reload, transitioning engines, beforePump availability swap, and blocked recovery", async () => {
+    // 1. Multi-device stale engine is stopped once (not once per spanned device).
+    const cfg = makeConfig();
+    const engines = new FakeEngines(cfg);
+    const unavailable = new Map<string, string>();
+    const sched = new Scheduler(cfg, engines, noopLog, unavailable);
+    sched.start();
+
+    const moeL = await sched.enqueue({ key: "llama:big-moe", cls: "chat", client: "studio" }).granted;
+    moeL.instance!.dirtySlots!.add(0);
+    moeL.release({ chat: { toolCalls: false } });
+    engines.events.length = 0;
+
+    const moeChanged = makeConfig("single-client", (raw) => {
+      raw.enable["big-moe"].args = ["--flash-attn", "on"];
+    });
+    const res1 = await sched.applyConfig(moeChanged, () => (engines.cfg = moeChanged));
+    assert.deepEqual(res1.restarted, ["llama:big-moe"]);
+    assert.equal(
+      engines.events.filter((e) => e === "stop:llama:big-moe").length,
+      1,
+      "multi-device stale engine must only be stopped once",
+    );
+
+    // 2. Reload during an in-flight start of a removed entry waits for the transition and stops it.
+    await new Promise((r) => setTimeout(r, 20));
+    let releaseStart!: () => void;
+    const sdStarted = new Promise<void>((started) => {
+      engines.startGate = (key) => {
+        if (key !== "runtime:sd-main") return Promise.resolve();
+        started();
+        return new Promise<void>((r) => (releaseStart = r));
+      };
+    });
+    const pendingSd = sched.enqueue({ key: "runtime:sd-main", cls: "chat", client: "studio" });
+    await sdStarted;
+    const withoutSd = makeConfig("single-client", (raw) => {
+      raw.enable["big-moe"].args = ["--flash-attn", "on"];
+      delete raw.runtimes["sd-main"];
+      delete raw.enable["qwen-image-21"];
+    });
+    const reloadPromise = sched.applyConfig(withoutSd, () => (engines.cfg = withoutSd));
+    await new Promise((r) => setTimeout(r, 20));
+    engines.startGate = null;
+    releaseStart();
+    const res2 = await reloadPromise;
+    assert.deepEqual(res2.restarted, ["runtime:sd-main"]);
+    assert.equal(engines.running.has("runtime:sd-main"), false);
+    await assert.rejects(() => pendingSd.granted, /removed or moved/);
+
+    // 3. Blocked home device recovers on reload once availability/config is fixed via beforePump.
+    await sched.shutdown();
+
+    const cfg3 = makeConfig();
+    const engines3 = new FakeEngines(cfg3);
+    const unavail3 = new Map<string, string>([["qwen3.8", "missing file"]]);
+    const sched3 = new Scheduler(cfg3, engines3, noopLog, unavail3);
+    sched3.start();
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(engines3.running.has("llama:qwen3.8"), false, "unavailable home does not start at boot");
+
+    // Simulate reload after installing files: beforePump clears unavailable so pump boots home immediately.
+    let seenByEngine: ResolvedConfig | null = null;
+    const origStart = engines3.start.bind(engines3);
+    engines3.start = async (k) => {
+      seenByEngine = engines3.cfg;
+      return origStart(k);
+    };
+    const cfg3Next = makeConfig("single-client", (raw) => {
+      raw.enable["qwen3.8"].description = "installed";
+    });
+    await sched3.applyConfig(cfg3Next, () => {
+      engines3.cfg = cfg3Next;
+      unavail3.clear();
+    });
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(engines3.running.has("llama:qwen3.8"), true, "newly available home boots on reload");
+    assert.equal(seenByEngine, cfg3Next, "engine manager already has next config before pump starts home");
+
+    // Force home failure -> device blocks -> reload with fixed start unblocks and recovers.
+    await sched3.drain("gpu0");
+    engines3.failStarts.add("llama:qwen3.8");
+    sched3.resume("gpu0");
+    await new Promise((r) => setTimeout(r, 40));
+    assert.equal(sched3.status().devices.find((d) => d.device === "gpu0")!.state, "blocked");
+    engines3.failStarts.delete("llama:qwen3.8");
+    await sched3.applyConfig(cfg3Next);
+    await new Promise((r) => setTimeout(r, 40));
+    assert.equal(sched3.status().devices.find((d) => d.device === "gpu0")!.state, "ready");
+    assert.equal(engines3.running.has("llama:qwen3.8"), true);
+
+    await sched3.shutdown();
   });
 });
