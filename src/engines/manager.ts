@@ -90,6 +90,11 @@ export class LocalEngineManager implements EngineManager {
     return restoreLlamaSlot(this.ctx, inst, entry);
   }
 
+  async loadModel(inst: Instance, modelId: string): Promise<void> {
+    if (inst.kind !== "llama-router") throw new Error(`cannot load model on ${inst.kind} instance`);
+    await clientForRouter(this.ctx.cfg, inst).load(modelId);
+  }
+
   async unloadModel(inst: Instance, modelId: string): Promise<void> {
     if (inst.kind !== "llama-router") throw new Error(`cannot unload model on ${inst.kind} instance`);
     await clientForRouter(this.ctx.cfg, inst).unload(modelId);
@@ -101,7 +106,7 @@ export class LocalEngineManager implements EngineManager {
     return runCliEntry(this.ctx, entry as EnabledCli, inputs, signal);
   }
 
-  memory(device: DeviceSpec, own: Instance | null): Promise<MemoryState> {
+  memory(device: DeviceSpec, own: Instance | Instance[] | null): Promise<MemoryState> {
     return probeDeviceMemory(device, own, this.probe);
   }
 

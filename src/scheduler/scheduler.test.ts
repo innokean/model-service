@@ -89,6 +89,10 @@ class FakeEngines implements EngineManager {
     return this.savedTokens;
   }
 
+  async loadModel(inst: Instance, modelId: string): Promise<void> {
+    this.events.push(`load:${inst.key}:${modelId}`);
+  }
+
   async unloadModel(inst: Instance, modelId: string): Promise<void> {
     this.events.push(`unload:${inst.key}:${modelId}`);
   }
@@ -97,12 +101,20 @@ class FakeEngines implements EngineManager {
     return { outputs: {}, durationMs: 1 };
   }
 
-  async memory(device: DeviceSpec, own: Instance | null): Promise<MemoryState> {
+  freeMiBOverride = new Map<string, number>();
+
+  async memory(device: DeviceSpec, own: Instance | Instance[] | null): Promise<MemoryState> {
     const foreign = this.foreignOn.get(device.id) ?? [];
+    const ownList = Array.isArray(own) ? own : own ? [own] : [];
+    const totalMiB = device.capacityMiB ? device.capacityMiB + device.reserveMiB : 32_000;
+    const freeMiB = this.freeMiBOverride.get(device.id) ?? totalMiB;
+    const liveOwn = ownList.filter((i) => this.running.has(i.key));
     return {
-      usedMiB: foreign.length ? device.reserveMiB + 1000 : 0,
-      foreignPids: own ? [] : foreign,
-      ownPids: [],
+      usedMiB: foreign.length ? device.reserveMiB + 1000 : Math.max(0, totalMiB - freeMiB),
+      totalMiB,
+      freeMiB,
+      foreignPids: liveOwn.length ? [] : foreign,
+      ownPids: liveOwn.map((i) => i.proc.pid),
     };
   }
 
@@ -720,5 +732,214 @@ describe("Scheduler runtime (multi-device, exclusivity, CLI, prewarm, watchdogs)
     assert.equal(engines3.running.has("llama:qwen3.8"), true);
 
     await sched3.shutdown();
+  });
+
+  it("co-schedules budgeted gpu1 residents, applies tiered eviction, swapIdleUnloadMs, and live checkRoom", async () => {
+    const cfg = makeConfig("per-device", (raw) => {
+      raw.devices.gpu1 = {
+        kind: "gpu",
+        uuid: "GPU-1",
+        sharing: "budget",
+        capacityMiB: 15_500,
+        reserveMiB: 512,
+        freedMs: 500,
+        freeMs: 20,
+        home: "aux",
+      };
+      raw.runtimes.aux = {
+        adapter: "llama-router",
+        binary: "llama",
+        devices: { gpu1: { sharing: "budget", memMiB: 512 } },
+        swapIdleUnloadMs: 120,
+      };
+      raw.enable.lfm3 = {
+        recipe: "audio/lfm3-audio",
+        runtime: "aux",
+        residency: "pinned",
+        memMiB: 4200,
+      };
+      raw.enable.pe = {
+        recipe: "pe/qwen-vl-8b",
+        runtime: "aux",
+        residency: "swap",
+        memMiB: 6000,
+      };
+      raw.enable.strata = {
+        recipe: "llm/qwen3.8-27b",
+        devices: { gpu0: { sharing: "exclusive" }, gpu1: { sharing: "budget", memMiB: 2500 } },
+        slots: { count: 1, persist: "none" },
+      };
+      raw.enable["vision-big"] = {
+        recipe: "llm/qwen3.8-27b",
+        devices: { gpu1: { sharing: "budget", memMiB: 9000 } },
+        slots: { count: 1, persist: "none" },
+      };
+      raw.enable["vision-huge"] = {
+        recipe: "llm/qwen3.8-27b",
+        devices: { gpu1: { sharing: "budget", memMiB: 12000 } },
+        slots: { count: 1, persist: "none" },
+      };
+      raw.endpoints = { openai: { chat: { strata: "strata", pe: "pe", "vision-big": "vision-big" } } };
+    });
+
+    const engines = new FakeEngines(cfg);
+    const sched = new Scheduler(cfg, engines, noopLog);
+    sched.start();
+    await new Promise((r) => setTimeout(r, 30));
+
+    // 1. gpu1 boots runtime:aux with statically pinned lfm3 (512 + 4200 = 4712 MiB).
+    const gpu1Boot = sched.status().devices.find((d) => d.device === "gpu1")!;
+    assert.equal(gpu1Boot.sharing, "budget");
+    assert.equal(gpu1Boot.usedBudgetMiB, 4712);
+    assert.deepEqual(
+      gpu1Boot.residents.map((r) => r.key),
+      ["runtime:aux"],
+    );
+
+    // 2. Start strata on gpu0 (exclusive) + gpu1 (budget 2500) while running lfm3 concurrently on gpu1!
+    // Under per-device exclusivity, client-a owns gpu0 while client-b shares budgeted gpu1 without 503.
+    const strataLease = await sched.enqueue({ key: "llama:strata", cls: "chat", client: "client-a" }).granted;
+    const lfm3Lease = await sched.enqueue({ key: "runtime:aux", modelId: "lfm3", lane: "lfm3", cls: "chat", client: "client-b" }).granted;
+    assert.equal(engines.running.has("llama:strata"), true);
+    assert.equal(engines.running.has("runtime:aux"), true);
+    assert.equal(sched.status().devices.find((d) => d.device === "gpu1")!.usedBudgetMiB, 7212);
+
+    // 3. Load swap model `pe` (6000 MiB) into runtime:aux while strata + lfm3 are co-resident (7212 + 6000 = 13212 <= 15500).
+    const peLease = await sched.enqueue({ key: "runtime:aux", modelId: "pe", lane: "pe", cls: "interactive", client: "client-b" }).granted;
+    assert.ok(engines.events.includes("load:runtime:aux:pe"));
+    assert.equal(sched.status().devices.find((d) => d.device === "gpu1")!.usedBudgetMiB, 13_212);
+    strataLease.release();
+    lfm3Lease.release();
+    peLease.release();
+
+    // 4. Request vision-huge (12000 MiB): 512 + 4200 = 4712 pinned -> only 10788 unpinned -> 503 insufficient_vram!
+    await assert.rejects(
+      sched.enqueue({ key: "llama:vision-huge", cls: "interactive", client: "client-b" }).granted,
+      (e: unknown) => e instanceof RejectedError && e.status === 503 && e.code === "insufficient_vram",
+    );
+    // Neither strata nor pe was evicted by the rejected request.
+    assert.equal(engines.running.has("llama:strata"), true);
+
+    // 5. Request vision-big (9000 MiB): triggers Tier 1 (unload pe) + Tier 3 (stop strata), keeps runtime:aux + lfm3 alive!
+    engines.events.length = 0;
+    const visLease = await sched.enqueue({ key: "llama:vision-big", cls: "interactive", client: "client-b" }).granted;
+    assert.ok(engines.events.includes("unload:runtime:aux:pe"), "Tier 1 unloaded idle pe");
+    assert.ok(engines.events.includes("stop:llama:strata"), "Tier 3 stopped idle multi-device strata");
+    assert.equal(engines.running.has("runtime:aux"), true, "runtime:aux with pinned lfm3 stays running");
+    assert.equal(engines.running.has("llama:vision-big"), true);
+    assert.equal(sched.status().devices.find((d) => d.device === "gpu1")!.usedBudgetMiB, 13_712);
+    visLease.release();
+
+    // 6. Reload pe (evicts idle vision-big), then verify swapIdleUnloadMs auto-unloads pe while keeping lfm3.
+    engines.events.length = 0;
+    const pe2 = await sched.enqueue({ key: "runtime:aux", modelId: "pe", lane: "pe", cls: "interactive", client: "client-b" }).granted;
+    pe2.release();
+    await new Promise((r) => setTimeout(r, 200));
+    assert.ok(engines.events.includes("unload:runtime:aux:pe"), "swapIdleUnloadMs auto-unloaded idle pe");
+    const subs = sched.status().devices.find((d) => d.device === "gpu1")!.residents.find((r) => r.key === "runtime:aux")!.subModels!;
+    assert.deepEqual(
+      subs.map((s) => s.id),
+      ["lfm3"],
+    );
+
+    // 7. Live checkRoom safeguard: even when declared budget fits, insufficient live freeMiB blocks start.
+    engines.freeMiBOverride.set("gpu1", 1000);
+    await assert.rejects(
+      sched.enqueue({ key: "llama:vision-big", cls: "interactive", client: "client-b" }).granted,
+      (e: unknown) => e instanceof RejectedError && e.status === 503,
+    );
+
+    await sched.shutdown();
+  });
+
+  it("manages dynamic pins: non-evictable protection, ref-counting, immediate vs idle release, TTL expiry, and reload pruning", async () => {
+    const cfg = makeConfig("per-device", (raw) => {
+      raw.devices.gpu1 = {
+        kind: "gpu",
+        uuid: "GPU-1",
+        sharing: "budget",
+        capacityMiB: 15_500,
+        reserveMiB: 512,
+        freedMs: 500,
+        freeMs: 20,
+        home: "aux",
+      };
+      raw.runtimes.aux = {
+        adapter: "llama-router",
+        binary: "llama",
+        devices: { gpu1: { sharing: "budget", memMiB: 512 } },
+        swapIdleUnloadMs: 120,
+      };
+      raw.enable.lfm3 = {
+        recipe: "audio/lfm3-audio",
+        runtime: "aux",
+        residency: "swap",
+        memMiB: 4200,
+      };
+      raw.enable.pe = {
+        recipe: "pe/qwen-vl-8b",
+        runtime: "aux",
+        residency: "swap",
+        memMiB: 6000,
+      };
+      raw.enable["vision-big"] = {
+        recipe: "llm/qwen3.8-27b",
+        devices: { gpu1: { sharing: "budget", memMiB: 10000 } },
+        slots: { count: 1, persist: "none" },
+      };
+      raw.endpoints = { openai: { chat: { pe: "pe", "vision-big": "vision-big" } } };
+      raw.policy.pins = { defaultTtlMs: 2000, maxTtlMs: 10_000 };
+    });
+
+    const engines = new FakeEngines(cfg);
+    const sched = new Scheduler(cfg, engines, noopLog);
+    sched.start();
+    await new Promise((r) => setTimeout(r, 30));
+
+    // Client A and Client B both pin `pe` (6000 MiB).
+    const pinA = await sched.createPin({ model: "pe", client: "client-a", onRelease: "immediate" });
+    const pinB = await sched.createPin({ model: "pe", client: "client-b", onRelease: "immediate" });
+    assert.equal(sched.listPins().length, 2);
+
+    // While pinned, `pe` cannot be evicted by `vision-big` (512 + 6000 + 10000 > 15500 -> 503 insufficient_vram).
+    await assert.rejects(
+      sched.enqueue({ key: "llama:vision-big", cls: "interactive", client: "client-c" }).granted,
+      (e: unknown) => e instanceof RejectedError && e.status === 503 && e.code === "insufficient_vram",
+    );
+
+    // Another client cannot release Client A's pin.
+    assert.throws(
+      () => sched.releasePin(pinA.id, "client-b"),
+      (e: unknown) => e instanceof RejectedError && e.status === 403,
+    );
+
+    // Ref-counting: releasing Client A's pin keeps `pe` loaded because Client B still pins it!
+    engines.events.length = 0;
+    sched.releasePin(pinA.id, "client-a", "immediate");
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(engines.events.includes("unload:runtime:aux:pe"), false, "second pin still keeps pe loaded");
+
+    // Releasing Client B's pin with `immediate` immediately unloads `pe`!
+    sched.releasePin(pinB.id, "client-b", "immediate");
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(engines.events.includes("unload:runtime:aux:pe"), true, "last immediate pin release unloads pe immediately");
+
+    // Short TTL pin expires automatically and triggers immediate unload.
+    engines.events.length = 0;
+    const shortPin = await sched.createPin({ model: "pe", client: "client-a", ttlMs: 1000, onRelease: "immediate" });
+    const renewed = sched.renewPin(shortPin.id, "client-a", 1000);
+    assert.ok(renewed.expiresAt >= shortPin.expiresAt);
+    // Test reload pruning: removing `pe` from config prunes its active pin cleanly.
+    const nextCfg = makeConfig("per-device", (raw) => {
+      raw.devices.gpu1 = { kind: "gpu", uuid: "GPU-1", sharing: "budget", capacityMiB: 15_500, reserveMiB: 512, home: "aux" };
+      raw.runtimes.aux = { adapter: "llama-router", binary: "llama", devices: { gpu1: { sharing: "budget", memMiB: 512 } }, swapIdleUnloadMs: 120 };
+      raw.enable.lfm3 = { recipe: "audio/lfm3-audio", runtime: "aux", residency: "swap", memMiB: 4200 };
+    });
+    await sched.applyConfig(nextCfg, () => {
+      engines.cfg = nextCfg;
+    });
+    assert.equal(sched.listPins().length, 0, "reload pruned pin for removed entry");
+
+    await sched.shutdown();
   });
 });

@@ -110,7 +110,12 @@ export function apiIndex(cfg: ResolvedConfig, unavailable: Map<string, string>) 
       { method: "PUT", path: "/api/blobs/{sha256}", summary: "Upload raw binary blob (application/octet-stream) addressed by sha256" },
       { method: "GET", path: "/api/blobs/{sha256}", summary: "Download stored output or input blob (HEAD also supported)" },
       { method: "POST", path: "/api/prewarm", summary: "Ask the scheduler to prewarm a runtime or entry ({\"target\": \"...\"})" },
-      { method: "POST", path: "/api/client/release", summary: "Release the caller's exclusivity lock" },
+      { method: "GET", path: "/api/pins", summary: "List active dynamic model residency pins" },
+      { method: "POST", path: "/api/pins", summary: "Pin a model resident with TTL and optional onRelease (idle|immediate)" },
+      { method: "POST", path: "/api/pins/{id}/renew", summary: "Extend a pin's TTL" },
+      { method: "GET", path: "/api/pins/{id}/hold", summary: "Hold an SSE keepalive stream tied to a pin; disconnect releases it" },
+      { method: "DELETE", path: "/api/pins/{id}", summary: "Release a pin (?unload=idle|immediate)" },
+      { method: "POST", path: "/api/client/release", summary: "Release the caller's exclusivity lock and pins" },
       ...Object.keys(cfg.endpoints.upstream).map((name) => ({
         method: "*",
         path: `/upstream/${name}/*`,
@@ -411,8 +416,60 @@ export function openApiSpec(cfg: ResolvedConfig, _unavailable: Map<string, strin
           responses: { "200": { description: "Prewarm result" } },
         },
       },
+      "/api/pins": {
+        get: { summary: "List active dynamic model pins", responses: { "200": { description: "Active pins" } } },
+        post: {
+          summary: "Pin a model resident (loads it if needed)",
+          requestBody: {
+            required: true,
+            content: {
+              "application/json": {
+                schema: {
+                  type: "object",
+                  required: ["model"],
+                  properties: {
+                    model: { type: "string", description: "Published model id or enabled entry id" },
+                    ttlMs: { type: "integer", minimum: 1000, description: "Pin TTL in ms (clamped to policy.pins.maxTtlMs)" },
+                    onRelease: { type: "string", enum: ["idle", "immediate"], default: "idle" },
+                  },
+                },
+              },
+            },
+          },
+          responses: {
+            "201": { description: "Pin created or refreshed" },
+            "400": { description: "Invalid model or parameters" },
+            "404": { description: "Unknown model" },
+            "503": { description: "Unavailable, resource_busy, or insufficient_vram" },
+          },
+        },
+      },
+      "/api/pins/{id}": {
+        delete: {
+          summary: "Release a pin",
+          parameters: [
+            { name: "id", in: "path", required: true, schema: { type: "string", format: "uuid" } },
+            { name: "unload", in: "query", required: false, schema: { type: "string", enum: ["idle", "immediate"] } },
+          ],
+          responses: { "200": { description: "Released" }, "403": { description: "Owned by another client" }, "404": { description: "Not found" } },
+        },
+      },
+      "/api/pins/{id}/renew": {
+        post: {
+          summary: "Extend a pin's TTL",
+          parameters: [{ name: "id", in: "path", required: true, schema: { type: "string", format: "uuid" } }],
+          responses: { "200": { description: "Updated pin" }, "403": { description: "Owned by another client" }, "404": { description: "Not found" } },
+        },
+      },
+      "/api/pins/{id}/hold": {
+        get: {
+          summary: "Attach an SSE keepalive stream whose disconnect immediately releases the pin",
+          parameters: [{ name: "id", in: "path", required: true, schema: { type: "string", format: "uuid" } }],
+          responses: { "200": { description: "text/event-stream keepalive" }, "403": { description: "Owned by another client" }, "404": { description: "Not found" } },
+        },
+      },
       "/api/client/release": {
-        post: { summary: "Release the exclusivity lock", responses: { "200": { description: "Release result" } } },
+        post: { summary: "Release the exclusivity lock and pins", responses: { "200": { description: "Release result" } } },
       },
     },
   };

@@ -8,7 +8,7 @@
 ## 1. Design Principles
 
 1. **Separate reusable recipes from host setup.** Recipe files describe a model or engine's files, flags, capabilities, and defaults. A machine's `host.json` describes hardware, binaries, isolation, policy, and which recipes are enabled and where they run.
-2. **Stability over cleverness (1 engine per device).** No two running engine processes may claim overlapping devices. Multi-model residency happens only inside engines that explicitly manage it themselves (`llama-router` with `pinned`/`swap` lanes, and `sd-server` with per-request recipe switching).
+2. **Stability by default, opt-in budgeted sharing.** Every device defaults to `"sharing": "exclusive"` (strict 1-engine-per-device ownership). A device may explicitly opt in to `"sharing": "budget"` with a declared `capacityMiB` so compatible engines (for example a vision sidecar alongside a `llama-router` runtime) can co-reside within a declared memory budget backed by live pre-launch headroom checks.
 3. **Single demanding active application.** The host is designed for one user running one demanding client at a time (e.g., Studio *or* Hermes *or* batch `art`), with explicit conflict signalling so a second app fails fast with a clear message instead of thrashing RAM/VRAM.
 4. **Opt-in slots and KV persistence.** `llama.cpp` recipes default to `slots: 1` with no KV saving. Multi-slot routing (`SlotBook`) and tmpfs slot-0 persistence are enabled only on interactive/orchestrator profiles that need them.
 5. **Operator-managed binaries and human-readable model storage.** `model-service` never compiles engines, auto-updates weights, prunes models, or uses content-addressed model filenames. Model storage remains:
@@ -262,10 +262,19 @@ Because `big-moe` claims `["gpu0", "cpu"]`, the scheduler stops any engine runni
 
 Every standalone engine (under `runtimes` or `enable`) declares:
 
-- `devices`: non-empty list of device IDs from `host.devices`.
+- `devices`: either an array shorthand of device IDs (all `"exclusive"`), or a uniform per-device claim map:
+  ```json
+  "devices": {
+    "gpu0": { "sharing": "exclusive", "memMiB": 31500 },
+    "gpu1": { "sharing": "budget", "memMiB": 2200 }
+  }
+  ```
+  - Each `host.devices.<id>` declares `"sharing": "exclusive" | "budget"` (default `"exclusive"`) and optional `"capacityMiB"` (required when `"sharing": "budget"`). Startup validates `capacityMiB + reserveMiB` against reported GPU VRAM (`nvidia-smi`) or host RAM (`MemTotal`).
+  - A `"budget"` claim requires the target device to have `"sharing": "budget"` and a positive `memMiB <= capacityMiB`. An `"exclusive"` claim works on either device mode (on a `"budget"` device it drains and stops all co-residents first, or rejects with `503 insufficient_vram` if an active pin blocks it); `memMiB` is optional on `"exclusive"` claims.
+  - Budgeted devices support co-resident engines running concurrently. When free budget is insufficient, the scheduler evicts idle unpinned residents one step at a time in tiered order: (1) router swap sub-models, (2) single-device standalone engines, (3) multi-device engines. Active pins (static `residency: "pinned"` on budgeted routers and dynamic `/api/pins`) are never evicted; over-subscribed requests fail fast with `503 insufficient_vram` naming the active pins.
 - `devicePolicy`:
-  - `"all"` *(default)*: every listed device must exist in `host.devices`, and the engine claims all of them atomically (for 2-GPU tensor splits or GPU+CPU MoE models).
-  - `"first-configured"`: resolves at startup to the first listed device that exists in `host.devices` (e.g., `["gpu1", "gpu0"]` resolves to `gpu1` on a 2-GPU host and `gpu0` on a 1-GPU host). Startup logs the resolved binding explicitly.
+  - `"all"` *(default)*: every listed device must exist in `host.devices`, and the engine claims all of them atomically (for 2-GPU tensor splits, GPU+CPU MoE models, or `gpu0` exclusive + `gpu1` budgeted vision sidecars).
+  - `"first-configured"`: requires array shorthand; resolves at startup to the first listed device that exists in `host.devices` (e.g., `["gpu1", "gpu0"]` resolves to `gpu1` on a 2-GPU host and `gpu0` on a 1-GPU host). Startup logs the resolved binding explicitly.
 
 **Device return targets:** each `host.devices.<id>` may name a `home` (the engine the device returns to when idle, started at boot) and a `fallback` (used when the home is unavailable). Both are optional; a device without a home starts nothing at boot and loads engines on demand only. Such a device may set `idleUnloadMs` (default `0`, off): after its resident engine has been idle that long on every device it spans, the scheduler saves persisted slots, stops the engine, forgets `lastChat`, and leaves the device empty until the next request. `idleUnloadMs` is rejected together with `home` or `fallback`, because an empty device would reload them at once.
 
@@ -357,9 +366,10 @@ All recipes share these common fields:
 }
 ```
 
-Attached in `host.json` with `"runtime": "<llama-router-id>"` and `"residency": "pinned" | "swap"`.
-- Multiple `llama-router` runtimes may exist on different devices (e.g., `audio-cpu` on `cpu` and `pe-gpu1` on `gpu1`).
+Attached in `host.json` with `"runtime": "<llama-router-id>"` and `"residency": "pinned" | "swap"` (plus required `"memMiB"` when the router runs on a `"budget"` device).
+- Multiple `llama-router` runtimes may exist on different devices (e.g., `audio-cpu` on `cpu` and `aux` on `gpu1`).
 - Each router runs with `--no-models-autoload --models-max 0`; `model-service` controls load/unload explicitly so pinned models are never evicted.
+- A `llama-router` runtime may set `"swapIdleUnloadMs"` (default `0`, off): unpinned loaded sub-models are unloaded automatically after that much idle time while the router process and any pinned models remain warm. On a `"budget"` device, the scheduler owns sub-model loading and eviction (each model gets its own lane and multiple swap models may coexist when the budget fits).
 - `capabilities.embeddings: true` writes `embeddings = true` into the model's preset section (and makes it an `endpoints.openai.embeddings` target). `args` (recipe or `enable.<id>`, e.g. `["--flash-attn", "on", "--no-mmap"]`) are translated into per-model preset keys (`flash-attn = on`, `no-mmap = true`); owned flags and bare values are refused.
 - A `llama` recipe may be attached to a `llama-router` runtime (`enable.<id>.runtime`): `files`, `context` (as `ctxSize`), `embeddings`, `description`/`tags`, and `args` carry over; `env` and `thinking` cannot be expressed per model in a preset and are refused.
 
@@ -462,7 +472,7 @@ Configured under `policy.exclusivity`:
 
 - `mode: "single-client" | "per-device" | "shared"`
   - `single-client` (default): one client owns the whole host; any other client gets `503 resource_busy` until the owner releases or idles out.
-  - `per-device`: each device has its own owner, so a second client may use devices the first one is not holding (e.g. STT/embeddings on `cpu` or `gpu1` while a harness session owns `gpu0`). A request claims every device of its engine atomically and conflicts when any of them is owned by another client; the `503` lists the conflicting `devices`. `GET /api/status` adds `exclusivity.devices` (owner per device) and keeps `activeClient` as the most recently active owner.
+  - `per-device`: each exclusive device has its own owner, so a second client may use devices the first one is not holding (e.g. STT/embeddings on `cpu` or `gpu1` while a harness session owns `gpu0`). Devices with `"sharing": "budget"` are shared across clients under `per-device` mode. A request claims every exclusive device of its engine atomically and conflicts when any of them is owned by another client; the `503` lists the conflicting `devices`. `GET /api/status` adds `exclusivity.devices` (owner per device) and keeps `activeClient` as the most recently active owner.
   - `shared`: no ownership; every client is admitted.
 - `onConflict: "reject"` (returns HTTP `503` in standard OpenAI error shape naming the active client, held devices, and idle age)
 - `idleReleaseMs`: automatic release after inactivity (default `120000` ms)
@@ -474,8 +484,16 @@ Configured under `policy.exclusivity`:
 3. Fallback `"anonymous:<client-hint>"`.
 
 **Explicit release:**
-- `POST /api/client/release` (called by Studio on graceful shutdown), or
+- `POST /api/client/release` (called by Studio on graceful shutdown; releases both exclusivity ownership and any dynamic pins held by that client), or
 - `modelctl release` from the terminal.
+
+**Dynamic model pins (`policy.pins` & `/api/pins`):**
+Configured under `policy.pins` (`defaultTtlMs`, default `120000`; `maxTtlMs`, default `600000`). Clients may dynamically pin any enabled chat, embedding, audio, or HTTP model resident—both for an app's full lifetime and for mid-run feature toggles (e.g. turning audio on or off):
+- `POST /api/pins` `{ "model": "<id>", "ttlMs"?: 120000, "onRelease"?: "idle" | "immediate" }` — loads the model if needed and pins it (idempotent per `(client, model)`, reference-counted across clients). Fails fast with `503 insufficient_vram` when existing pins leave too little budget.
+- `GET /api/pins` (or `npm run modelctl -- pins`) — lists active pins.
+- `POST /api/pins/:id/renew` — extends TTL; normal API activity from the owning client also auto-renews its pins.
+- `GET /api/pins/:id/hold` — opens an SSE keepalive stream; while open, TTL expiry is paused, and if the client crashes or disconnects, the pin releases immediately.
+- `DELETE /api/pins/:id[?unload=idle|immediate]` — releases the pin (`immediate` unloads the model/sub-model as soon as no other pin or active request holds it; `idle` falls back to `swapIdleUnloadMs` / `idleUnloadMs`).
 
 ---
 
@@ -516,5 +534,5 @@ The `endpoints` block decouples public API names from internal enabled recipe ID
    - Preserves `.model-install.lock`, cross-filesystem hard-link preflight, and zero automatic overwrites. The installer only ever adds canonical files and links, so it may run beside a running service; `npm run modelctl -- reload` (or `POST /admin/reload`) makes the service pick the new files up.
 4. **Online reload (`POST /admin/reload`, `npm run modelctl -- reload`, or `SIGHUP`):**
    - Re-reads the host config and recipes and re-runs the availability checks. A config that fails validation is rejected with `400` and the running configuration stays active; nothing is applied half-way.
-   - Differences that need a restart are rejected with `409` and listed in `blockers`: `dataRoot`, `modelsDir`, `sdRoot`, `listen`, `slots`, and a device's `kind`, `uuid`, or `cpus` (devices cannot be added or removed online). Anything else applies online: `enable`, `endpoints` (aliases, roles, publishes), `runtimes`, `policy`, recipe parameters, LoRA adapters, and a device's `home`, `fallback`, `idleUnloadMs`, and thresholds.
-   - Only engines whose launch fingerprint changed restart: binary, effective args (`llama-server` flags, the router preset, `sd-server` flags), env, devices, or isolation. The reload waits for their in-flight requests (up to `policy.timeouts.drainTimeoutMs`), saves persisted slots, stops them, and the scheduler starts the new home on the next request or idle return. Queued work on those devices waits instead of being rejected; a queued request whose entry was removed or moved to other devices gets a `503` asking it to retry. Every other engine, session, and slot assignment survives. The response lists `restarted` keys, the new `unavailable` map, and CPU-overlap `warnings`.
+   - Differences that need a restart are rejected with `409` and listed in `blockers`: `dataRoot`, `modelsDir`, `sdRoot`, `listen`, `slots`, and a device's `kind`, `uuid`, `cpus`, or `sharing` (devices cannot be added, removed, or switched between `"exclusive"` and `"budget"` online). Anything else applies online: `enable`, `endpoints` (aliases, roles, publishes), `runtimes`, `policy` (including `pins`), `memMiB`, `capacityMiB`, `swapIdleUnloadMs`, recipe parameters, LoRA adapters, and a device's `home`, `fallback`, `idleUnloadMs`, and thresholds.
+   - Only engines whose launch fingerprint changed restart: binary, effective args (`llama-server` flags, the router preset, `sd-server` flags), env, devices (and per-device sharing mode), or isolation. Tuning `memMiB` or `swapIdleUnloadMs` applies online without restarting running engines. The reload waits for stale engines' in-flight requests (up to `policy.timeouts.drainTimeoutMs`), saves persisted slots, stops them, prunes pins for removed or moved entries, and lets the scheduler start the new home on the next request or idle return. Queued work on those devices waits instead of being rejected; a queued request whose entry was removed or moved to other devices gets a `503` asking it to retry. Every other engine, session, and slot assignment survives. The response lists `restarted` keys, the new `unavailable` map, and CPU-overlap `warnings`.

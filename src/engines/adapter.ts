@@ -67,8 +67,14 @@ export interface CliRunResult {
 
 export interface MemoryState {
   usedMiB: number;
+  /** Total device memory when known (GPU nvidia-smi totalMiB or CPU MemTotal). */
+  totalMiB?: number;
+  /** Free device memory when known (GPU totalMiB - usedMiB or CPU MemAvailable). */
+  freeMiB?: number;
   foreignPids: number[];
   ownPids: number[];
+  /** Per-engine-key PID attribution when one or more instances are resident. */
+  pidsByKey?: Record<string, number[]>;
   note?: string;
 }
 
@@ -77,13 +83,17 @@ export interface EngineManager {
   stop(inst: Instance): Promise<void>;
   saveState(inst: Instance): Promise<SaveResult>;
   restoreState(inst: Instance): Promise<number>;
+  loadModel?(inst: Instance, modelId: string): Promise<void>;
   unloadModel(inst: Instance, modelId: string): Promise<void>;
   runCli(
     entryId: string,
     inputs: Record<string, unknown>,
     signal?: AbortSignal,
   ): Promise<CliRunResult>;
-  memory(device: DeviceSpec, own: Instance | null): Promise<MemoryState>;
+  memory(
+    device: DeviceSpec,
+    own: Instance | Instance[] | null,
+  ): Promise<MemoryState>;
   warmPageCache(files: string[]): void;
 }
 
@@ -163,18 +173,40 @@ export function memAvailableMiB(
   return Math.floor(Number(m[1]) / 1024);
 }
 
+/** MemTotal from /proc/meminfo, in MiB. */
+export function memTotalMiB(
+  meminfo = readFileSync("/proc/meminfo", "utf8"),
+): number {
+  const m = /^MemTotal:\s+(\d+) kB/m.exec(meminfo);
+  if (!m) throw new Error("/proc/meminfo has no MemTotal");
+  return Math.floor(Number(m[1]) / 1024);
+}
+
 export async function probeDeviceMemory(
   device: DeviceSpec,
-  own: Instance | null,
+  own: Instance | Instance[] | null,
   probe: GpuProbe,
 ): Promise<MemoryState> {
+  const insts = own == null ? [] : Array.isArray(own) ? own : [own];
   if (device.kind === "cpu") {
     const avail = memAvailableMiB();
+    const total = memTotalMiB();
     const short = avail < device.reserveMiB;
+    const ownPids: number[] = [];
+    const pidsByKey: Record<string, number[]> = {};
+    for (const inst of insts) {
+      if (groupAlive(inst.proc.pid)) {
+        ownPids.push(inst.proc.pid);
+        pidsByKey[inst.key] = [inst.proc.pid];
+      }
+    }
     return {
       usedMiB: short ? device.reserveMiB + 1 : 0,
+      totalMiB: total,
+      freeMiB: avail,
       foreignPids: [],
-      ownPids: own && groupAlive(own.proc.pid) ? [own.proc.pid] : [],
+      ownPids,
+      pidsByKey,
       ...(short
         ? {
             note: `only ${avail} MiB of host RAM available, below the ${device.reserveMiB} MiB reserve`,
@@ -185,13 +217,34 @@ export async function probeDeviceMemory(
   const snap = (await probe.snapshot()).get(device.uuid);
   if (!snap)
     throw new Error(`nvidia-smi does not list ${device.id} (${device.uuid})`);
-  const marker = own ? await ownerMarker(own.proc) : null;
+  const markers = await Promise.all(
+    insts.map(async (inst) => ({
+      key: inst.key,
+      marker: await ownerMarker(inst.proc),
+    })),
+  );
   const ownPids: number[] = [];
   const foreignPids: number[] = [];
+  const pidsByKey: Record<string, number[]> = {};
   for (const a of snap.apps) {
-    (ownsPid(marker, a.pid) ? ownPids : foreignPids).push(a.pid);
+    const match = markers.find((m) => ownsPid(m.marker, a.pid));
+    if (match) {
+      ownPids.push(a.pid);
+      (pidsByKey[match.key] ??= []).push(a.pid);
+    } else if (!markers.length && ownsPid(null, a.pid)) {
+      ownPids.push(a.pid);
+    } else {
+      foreignPids.push(a.pid);
+    }
   }
-  return { usedMiB: snap.usedMiB, foreignPids, ownPids };
+  return {
+    usedMiB: snap.usedMiB,
+    totalMiB: snap.totalMiB,
+    freeMiB: Math.max(0, snap.totalMiB - snap.usedMiB),
+    foreignPids,
+    ownPids,
+    pidsByKey,
+  };
 }
 
 export async function spawnAndWait(

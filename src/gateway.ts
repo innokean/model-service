@@ -1,6 +1,14 @@
 import { createHash } from "node:crypto";
 import type { IncomingMessage, ServerResponse } from "node:http";
-import { advertisedContext, loraIndex, LoraRequestError, loraView, routerLane, validateLoraSelection } from "./config/loader.ts";
+import {
+  advertisedContext,
+  isBudgetedRuntime,
+  loraIndex,
+  LoraRequestError,
+  loraView,
+  routerLane,
+  validateLoraSelection,
+} from "./config/loader.ts";
 import type { Cls, EnabledHttp, EnabledLlama, EnabledLlamaRouterModel, ResolvedConfig } from "./config/types.ts";
 import { clientForRouter } from "./engines/llama-router.ts";
 import type { Log } from "./log.ts";
@@ -344,7 +352,7 @@ export class Gateway {
       if (lane === "0" && cls === "chat") this.scheduler.noteSession(session, engineKey);
     } else if (entry.adapter === "llama-router-model") {
       engineKey = `runtime:${entry.runtime}`;
-      lane = routerLane(entry);
+      lane = routerLane(entry, this.cfg);
     } else {
       engineKey = `http:${entry.id}`;
     }
@@ -352,7 +360,15 @@ export class Gateway {
     const stream = body.stream === true;
     let handle;
     try {
-      handle = this.scheduler.enqueue({ key: engineKey, cls, lane, client, label: `chat ${publicId} slot ${lane}`, ...swapGroup(entry) });
+      handle = this.scheduler.enqueue({
+        key: engineKey,
+        ...(entry.adapter === "llama-router-model" ? { modelId: entry.id } : {}),
+        cls,
+        lane,
+        client,
+        label: `chat ${publicId} slot ${lane}`,
+        ...swapGroup(entry),
+      });
     } catch (e) {
       const r = e as RejectedError;
       const extra: Json = {
@@ -405,7 +421,11 @@ export class Gateway {
     } catch (e) {
       clearTimeout(keepAlive);
       const r = e as RejectedError;
-      return fail(r.status && r.status !== 499 ? r.status : 503, r.message, r.retryAfterMs ? { retryAfterMs: r.retryAfterMs } : {});
+      return fail(r.status && r.status !== 499 ? r.status : 503, r.message, {
+        ...(r.code ? { type: r.code } : {}),
+        ...(r.retryAfterMs ? { retryAfterMs: r.retryAfterMs } : {}),
+        ...(r.extra ?? {}),
+      });
     }
     clearTimeout(keepAlive);
     if (finished) return lease.release({ failed: true });
@@ -448,7 +468,7 @@ export class Gateway {
     let timings: Json | undefined;
     try {
       if (entry.adapter === "llama-router-model") {
-        await clientForRouter(this.cfg, inst).ensure(entry.id);
+        await clientForRouter(this.cfg, inst).ensure(entry.id, { manageSwap: !isBudgetedRuntime(this.cfg, entry.runtime) });
       }
       const upstream = await fetch(`${inst.baseUrl}/v1/chat/completions`, {
         method: "POST",
@@ -551,9 +571,10 @@ export class Gateway {
     }
     const engineKey =
       entry.adapter === "llama" ? `llama:${entry.id}` : entry.adapter === "llama-router-model" ? `runtime:${entry.runtime}` : `http:${entry.id}`;
-    const lane = entry.adapter === "llama-router-model" ? routerLane(entry) : "0";
+    const lane = entry.adapter === "llama-router-model" ? routerLane(entry, this.cfg) : "0";
     const handle = this.scheduler.enqueue({
       key: engineKey,
+      ...(entry.adapter === "llama-router-model" ? { modelId: entry.id } : {}),
       cls: cls === "chat" ? "interactive" : cls,
       lane,
       client,
@@ -579,7 +600,9 @@ export class Gateway {
     }
     const inst = lease.instance!;
     try {
-      if (entry.adapter === "llama-router-model") await clientForRouter(this.cfg, inst).ensure(entry.id);
+      if (entry.adapter === "llama-router-model") {
+        await clientForRouter(this.cfg, inst).ensure(entry.id, { manageSwap: !isBudgetedRuntime(this.cfg, entry.runtime) });
+      }
       const up = await fetch(`${inst.baseUrl}/v1/embeddings`, {
         method: "POST",
         headers: { ...inst.headers, "Content-Type": "application/json" },

@@ -4,7 +4,7 @@ import { configPath } from "./config/paths.ts";
 /**
  * modelctl: local owner CLI for model-service.
  *
- *   npm run modelctl -- status | registry
+ *   npm run modelctl -- status | registry | pins
  *   npm run modelctl -- drain <device> | resume <device>
  *   npm run modelctl -- release [--force]
  *   npm run modelctl -- reload
@@ -107,6 +107,9 @@ switch (cmd) {
   case "registry":
     process.stdout.write(JSON.stringify(await (await fetch(`${local}/api/registry`, { headers: { "X-Client-Id": "modelctl" } })).json(), null, 2) + "\n");
     break;
+  case "pins":
+    process.stdout.write(JSON.stringify(await (await fetch(`${local}/api/pins`, { headers: { "X-Client-Id": "modelctl" } })).json(), null, 2) + "\n");
+    break;
   case "drain":
   case "resume":
     await post(`/admin/${cmd}`, { device: arg ?? "gpu0" });
@@ -124,6 +127,6 @@ switch (cmd) {
     await clients(arg ?? local);
     break;
   default:
-    process.stderr.write("usage: modelctl status | registry | drain <device> | resume <device> | release [--force] | reload | shutdown | clients [base-url]\n");
+    process.stderr.write("usage: modelctl status | registry | pins | drain <device> | resume <device> | release [--force] | reload | shutdown | clients [base-url]\n");
     process.exitCode = 2;
 }

@@ -229,4 +229,270 @@ describe("decideCluster (pure scheduler rule)", () => {
     const oneBusy: ClusterView = { devices: { gpu0: dev("gpu0", base), cpu: dev("cpu", { ...base, running: 1 }) }, tasks: [] };
     assert.ok(decideCluster(oneBusy, 601_000, policy).every((a) => a.do === "wait"));
   });
+
+  it("runs co-resident engines concurrently on a budgeted device in one tick", () => {
+    const view: ClusterView = {
+      devices: {
+        gpu0: dev("gpu0", {
+          current: "http:strata",
+          residents: [{ key: "http:strata", sharing: "exclusive", memMiB: 28000, freeLanes: ["0"], running: 0, devices: ["gpu0", "gpu1"], pinned: false, idleSince: 0 }],
+        }),
+        gpu1: dev("gpu1", {
+          sharing: "budget",
+          capacityMiB: 15500,
+          current: "runtime:aux",
+          residents: [
+            {
+              key: "runtime:aux",
+              sharing: "budget",
+              memMiB: 512,
+              freeLanes: ["lfm3", "pe"],
+              running: 0,
+              devices: ["gpu1"],
+              pinned: false,
+              idleSince: 0,
+              subModels: [{ id: "lfm3", memMiB: 4200, running: 0, pinned: true, idleSince: 0 }],
+            },
+            { key: "http:strata", sharing: "budget", memMiB: 2500, freeLanes: ["0"], running: 0, devices: ["gpu0", "gpu1"], pinned: false, idleSince: 0 },
+          ],
+        }),
+      },
+      tasks: [
+        task("t-strata", {
+          key: "http:strata",
+          devices: ["gpu0", "gpu1"],
+          claims: [
+            { device: "gpu0", sharing: "exclusive" },
+            { device: "gpu1", sharing: "budget", memMiB: 2500 },
+          ],
+          cls: "chat",
+          lane: "0",
+        }),
+        task("t-lfm3", {
+          key: "runtime:aux",
+          devices: ["gpu1"],
+          claims: [{ device: "gpu1", sharing: "budget", memMiB: 512 }],
+          subModel: { id: "lfm3", memMiB: 4200, staticPinned: true },
+          cls: "chat",
+          lane: "lfm3",
+        }),
+      ],
+    };
+    const actions = decideCluster(view, 1000, policy);
+    const runs = actions.filter((a) => a.do === "run");
+    assert.equal(runs.length, 2);
+    assert.deepEqual(new Set(runs.flatMap((a) => (a.do === "run" ? a.ids : []))), new Set(["t-strata", "t-lfm3"]));
+  });
+
+  it("evicts in tiered order on a budgeted device: Tier 1 router sub-model -> Tier 2 single-device -> Tier 3 multi-device", () => {
+    const makeGpu1 = () =>
+      dev("gpu1", {
+        sharing: "budget",
+        capacityMiB: 15500,
+        current: "runtime:aux",
+        residents: [
+          {
+            key: "runtime:aux",
+            sharing: "budget",
+            memMiB: 512,
+            freeLanes: ["lfm3", "pe"],
+            running: 0,
+            devices: ["gpu1"],
+            pinned: false,
+            idleSince: 10,
+            subModels: [
+              { id: "lfm3", memMiB: 4200, running: 0, pinned: true, idleSince: 10 },
+              { id: "pe", memMiB: 4000, running: 0, pinned: false, idleSince: 50 },
+            ],
+          },
+          { key: "http:vision-solo", sharing: "budget", memMiB: 3000, freeLanes: ["0"], running: 0, devices: ["gpu1"], pinned: false, idleSince: 40 },
+          { key: "http:strata", sharing: "budget", memMiB: 2500, freeLanes: ["0"], running: 0, devices: ["gpu0", "gpu1"], pinned: false, idleSince: 20 },
+        ],
+      });
+    const gpu0 = dev("gpu0", {
+      current: "http:strata",
+      residents: [{ key: "http:strata", sharing: "exclusive", memMiB: 28000, freeLanes: ["0"], running: 0, devices: ["gpu0", "gpu1"], pinned: false, idleSince: 20 }],
+    });
+    // Used on gpu1 = 512 + 4200 + 4000 + 3000 + 2500 = 14212 MiB (free = 1288 MiB).
+
+    // Need 3000 MiB (deficit 1712): Tier 1 (pe, 4000 MiB) alone suffices -> only unload-model pe!
+    const tTier1 = task("t1", {
+      key: "http:new-vis",
+      devices: ["gpu1"],
+      claims: [{ device: "gpu1", sharing: "budget", memMiB: 3000 }],
+      cls: "interactive",
+    });
+    const a1 = decideCluster({ devices: { gpu0, gpu1: makeGpu1() }, tasks: [tTier1] }, 1000, policy);
+    assert.deepEqual(a1, [
+      { do: "unload-model", key: "runtime:aux", modelId: "pe", devices: ["gpu1"], reason: "freeing budget for http:new-vis: ready interactive task" },
+    ]);
+
+    // Need 7000 MiB (deficit 5712): emits Tier 1 (pe 4000) first; once pe is gone, emits Tier 2 (vision-solo 3000) -> leaves multi-device strata untouched!
+    const tTier2 = task("t2", {
+      key: "http:new-vis",
+      devices: ["gpu1"],
+      claims: [{ device: "gpu1", sharing: "budget", memMiB: 7000 }],
+      cls: "interactive",
+    });
+    const a2a = decideCluster({ devices: { gpu0, gpu1: makeGpu1() }, tasks: [tTier2] }, 1000, policy);
+    assert.deepEqual(a2a, [
+      { do: "unload-model", key: "runtime:aux", modelId: "pe", devices: ["gpu1"], reason: "freeing budget for http:new-vis: ready interactive task" },
+    ]);
+    // After Tier 1 (pe) finishes unloading, Tier 2 (single-device vision-solo) is evicted before Tier 3 (multi-device strata).
+    const gpu1AfterTier1 = makeGpu1();
+    gpu1AfterTier1.residents![0]!.subModels = [{ id: "lfm3", memMiB: 4200, running: 0, pinned: true, idleSince: 10 }];
+    const a2b = decideCluster({ devices: { gpu0, gpu1: gpu1AfterTier1 }, tasks: [tTier2] }, 1000, policy);
+    assert.deepEqual(a2b, [
+      { do: "stop", key: "http:vision-solo", devices: ["gpu1"], reason: "freeing budget for http:new-vis: ready interactive task" },
+    ]);
+
+    // After Tier 1 & Tier 2 are gone, Tier 3 (multi-device strata 2500) is evicted when needed (need 9500 MiB).
+    const gpu1AfterTier2 = makeGpu1();
+    gpu1AfterTier2.residents![0]!.subModels = [{ id: "lfm3", memMiB: 4200, running: 0, pinned: true, idleSince: 10 }];
+    gpu1AfterTier2.residents = gpu1AfterTier2.residents!.filter((r) => r.key !== "http:vision-solo");
+    const tTier3 = task("t3", {
+      key: "http:new-vis",
+      devices: ["gpu1"],
+      claims: [{ device: "gpu1", sharing: "budget", memMiB: 9500 }],
+      cls: "interactive",
+    });
+    const a3 = decideCluster({ devices: { gpu0, gpu1: gpu1AfterTier2 }, tasks: [tTier3] }, 1000, policy);
+    assert.deepEqual(a3, [
+      { do: "stop", key: "http:strata", devices: ["gpu0", "gpu1"], reason: "freeing budget for http:new-vis: ready interactive task" },
+    ]);
+  });
+
+  it("handles atomic mixed exclusive+budget admission and fails fast with reject when pins over-commit", () => {
+    const gpu0Idle = dev("gpu0", {
+      current: "llama:qwen",
+      residents: [{ key: "llama:qwen", sharing: "exclusive", memMiB: 28000, freeLanes: ["0"], running: 0, devices: ["gpu0"], pinned: false, idleSince: 0 }],
+    });
+    const gpu1PinnedFull = dev("gpu1", {
+      sharing: "budget",
+      capacityMiB: 15500,
+      current: "runtime:aux",
+      pinDescriptions: ["lfm3 (4200 MiB, static pin)", "vision-pinned (9000 MiB, by client-a)"],
+      residents: [
+        {
+          key: "runtime:aux",
+          sharing: "budget",
+          memMiB: 512,
+          freeLanes: ["lfm3"],
+          running: 0,
+          devices: ["gpu1"],
+          pinned: false,
+          idleSince: 0,
+          subModels: [{ id: "lfm3", memMiB: 4200, running: 0, pinned: true, idleSince: 0 }],
+        },
+        { key: "http:vision-pinned", sharing: "budget", memMiB: 9000, freeLanes: ["0"], running: 0, devices: ["gpu1"], pinned: true, idleSince: 0 },
+      ],
+    });
+    // Non-evictable on gpu1 = 512 + 4200 + 9000 = 13712 MiB -> only 1788 MiB unpinned; strata needs 2500 MiB.
+    const strataTask = task("t-strata", {
+      key: "http:strata",
+      devices: ["gpu0", "gpu1"],
+      claims: [
+        { device: "gpu0", sharing: "exclusive" },
+        { device: "gpu1", sharing: "budget", memMiB: 2500 },
+      ],
+      cls: "chat",
+    });
+    const rejected = decideCluster({ devices: { gpu0: gpu0Idle, gpu1: gpu1PinnedFull }, tasks: [strataTask] }, 1000, policy);
+    assert.equal(rejected.length, 1);
+    assert.equal(rejected[0]!.do, "reject");
+    assert.match(rejected[0]!.reason, /gpu1 needs 2500 MiB.*1788 MiB unpinned.*lfm3/);
+    // Importantly, gpu0's llama:qwen was NOT stopped because admission is checked atomically before evicting!
+
+    // Exclusive device dynamic pin also rejects competing models cleanly.
+    const gpu0Pinned = dev("gpu0", {
+      current: "llama:qwen",
+      pinDescriptions: ["qwen (by client-a)"],
+      residents: [{ key: "llama:qwen", sharing: "exclusive", memMiB: 28000, freeLanes: ["0"], running: 0, devices: ["gpu0"], pinned: true, idleSince: 0 }],
+    });
+    const otherOnGpu0 = task("t-other", { key: "llama:other", devices: ["gpu0"], cls: "chat" });
+    const exclRej = decideCluster({ devices: { gpu0: gpu0Pinned }, tasks: [otherOnGpu0] }, 1000, policy);
+    assert.equal(exclRej.length, 1);
+    assert.equal(exclRej[0]!.do, "reject");
+    assert.match(exclRej[0]!.reason, /held by pinned/);
+  });
+
+  it("unloads idle unpinned router sub-models after swapIdleUnloadMs and immediately on pin release", () => {
+    const view: ClusterView = {
+      devices: {
+        gpu1: dev("gpu1", {
+          sharing: "budget",
+          capacityMiB: 15500,
+          current: "runtime:aux",
+          residents: [
+            {
+              key: "runtime:aux",
+              sharing: "budget",
+              memMiB: 512,
+              freeLanes: ["lfm3", "pe"],
+              running: 0,
+              devices: ["gpu1"],
+              pinned: false,
+              idleSince: 1000,
+              swapIdleUnloadMs: 60_000,
+              subModels: [
+                { id: "lfm3", memMiB: 4200, running: 0, pinned: true, idleSince: 1000 },
+                { id: "pe", memMiB: 6000, running: 0, pinned: false, idleSince: 1000 },
+              ],
+            },
+          ],
+        }),
+      },
+      tasks: [],
+    };
+    assert.deepEqual(decideCluster(view, 30_000, policy), [{ do: "wait", devices: ["gpu1"], until: 61_000, reason: "idle" }]);
+    assert.deepEqual(decideCluster(view, 61_000, policy), [
+      { do: "unload-model", key: "runtime:aux", modelId: "pe", devices: ["gpu1"], reason: "swap idle unload" },
+    ]);
+
+    // Immediate unload when a dynamic pin was released with onRelease: "immediate".
+    const immView: ClusterView = {
+      devices: {
+        gpu1: dev("gpu1", {
+          ...view.devices.gpu1!,
+          residents: [
+            {
+              ...view.devices.gpu1!.residents![0]!,
+              subModels: [
+                { id: "lfm3", memMiB: 4200, running: 0, pinned: false, idleSince: 2000, immediateUnload: true },
+              ],
+            },
+          ],
+        }),
+      },
+      tasks: [],
+    };
+    assert.deepEqual(decideCluster(immView, 2001, policy), [
+      { do: "unload-model", key: "runtime:aux", modelId: "lfm3", devices: ["gpu1"], reason: "pin released" },
+    ]);
+
+    // Regression: an exclusive gpu0 with a returnTarget spanning [gpu0, gpu1] must NOT starve
+    // gpu1's immediateUnload or swapIdleUnloadMs during idle maintenance.
+    const crossDevView: ClusterView = {
+      devices: {
+        gpu0: dev("gpu0", {
+          current: null,
+          idleSince: 2000,
+          returnTarget: {
+            key: "http:strata",
+            devices: ["gpu0", "gpu1"],
+            claims: [
+              { device: "gpu0", sharing: "exclusive" },
+              { device: "gpu1", sharing: "budget", memMiB: 2000 },
+            ],
+          },
+        }),
+        gpu1: immView.devices.gpu1!,
+      },
+      tasks: [],
+    };
+    const crossActions = decideCluster(crossDevView, 2001, policy);
+    assert.deepEqual(crossActions, [
+      { do: "unload-model", key: "runtime:aux", modelId: "lfm3", devices: ["gpu1"], reason: "pin released" },
+    ]);
+  });
 });

@@ -28,6 +28,12 @@ export interface ResolvedFile {
 
 export type IsolationMode = "direct" | "systemd-scope" | "container";
 
+export type DeviceSharing = "exclusive" | "budget";
+
+export type DeviceClaim =
+  | { device: string; sharing: "exclusive"; memMiB?: number }
+  | { device: string; sharing: "budget"; memMiB: number };
+
 export interface IsolationSpec {
   mode: IsolationMode;
   allowedCpus?: string;
@@ -50,6 +56,10 @@ export interface DeviceSpec {
   kind: "gpu" | "cpu";
   /** gpu: index or nvidia-smi UUID; empty for cpu. */
   uuid: string;
+  /** "exclusive" (1 engine at a time, default) or "budget" (co-resident engines up to capacityMiB). */
+  sharing: DeviceSharing;
+  /** Total allocatable MiB on this device (required for sharing: "budget"; optional on "exclusive"). */
+  capacityMiB?: number;
   /** gpu: MiB allowed in use when idle; cpu: MemAvailable floor in MiB. */
   reserveMiB: number;
   /** Enabled entry or runtime started at boot / idle return. */
@@ -131,11 +141,17 @@ export interface LimitsPolicy {
   diskFloorMiB: number;
 }
 
+export interface PinsPolicy {
+  defaultTtlMs: number;
+  maxTtlMs: number;
+}
+
 export interface PolicySpec {
   exclusivity: ExclusivityPolicy;
   scheduler: SchedulerPolicy;
   timeouts: TimeoutPolicy;
   limits: LimitsPolicy;
+  pins: PinsPolicy;
 }
 
 export interface SdRuntimeSpec {
@@ -144,6 +160,7 @@ export interface SdRuntimeSpec {
   binary: string;
   binaryPath: string;
   devices: string[];
+  deviceClaims: DeviceClaim[];
   devicePolicy: DevicePolicy;
   declaredDevices: string[];
   backend: string;
@@ -162,12 +179,15 @@ export interface LlamaRouterRuntimeSpec {
   binary: string;
   binaryPath: string;
   devices: string[];
+  deviceClaims: DeviceClaim[];
   devicePolicy: DevicePolicy;
   declaredDevices: string[];
   env: Record<string, string>;
   isolation: IsolationSpec;
   readyTimeoutMs: number;
   loadTimeoutMs: number;
+  /** Unload idle unpinned sub-models after this long (0 = disabled). */
+  swapIdleUnloadMs: number;
 }
 
 export type RuntimeSpec = SdRuntimeSpec | LlamaRouterRuntimeSpec;
@@ -230,6 +250,7 @@ export interface EnabledLlama extends EntryMeta {
   binaryPath: string;
   name: string;
   devices: string[];
+  deviceClaims: DeviceClaim[];
   devicePolicy: DevicePolicy;
   declaredDevices: string[];
   files: Record<string, ResolvedFile>;
@@ -301,6 +322,7 @@ export interface EnabledHttp extends EntryMeta {
   binary: string;
   binaryPath: string;
   devices: string[];
+  deviceClaims: DeviceClaim[];
   devicePolicy: DevicePolicy;
   declaredDevices: string[];
   files: Record<string, ResolvedFile>;
@@ -320,6 +342,7 @@ export interface EnabledCli extends EntryMeta {
   binary: string;
   binaryPath: string;
   devices: string[];
+  deviceClaims: DeviceClaim[];
   devicePolicy: DevicePolicy;
   declaredDevices: string[];
   files: Record<string, ResolvedFile>;

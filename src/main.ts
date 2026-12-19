@@ -7,6 +7,7 @@ import { Blobs } from "./blobs.ts";
 import { cpuOverlaps, loadConfig } from "./config/loader.ts";
 import { configPath } from "./config/paths.ts";
 import type { EnabledLlama } from "./config/types.ts";
+import { memTotalMiB } from "./engines/adapter.ts";
 import { stopIsolated } from "./engines/isolation.ts";
 import { LocalEngineManager } from "./engines/manager.ts";
 import { NvidiaSmi } from "./engines/nvidia.ts";
@@ -44,6 +45,14 @@ async function main() {
     const c = loadConfig(cfgPath);
     const gpus = Object.fromEntries(Object.entries(c.devices).filter(([, d]) => d.kind === "gpu"));
     if (Object.keys(gpus).length) await probe.resolveDevices(gpus);
+    for (const d of Object.values(c.devices)) {
+      if (d.kind === "cpu" && d.capacityMiB !== undefined) {
+        const totalMiB = memTotalMiB();
+        if (d.capacityMiB > totalMiB) {
+          throw new Error(`${d.id}: capacityMiB (${d.capacityMiB}) exceeds host total memory (${totalMiB} MiB)`);
+        }
+      }
+    }
     return c;
   };
   const cfg = await load();

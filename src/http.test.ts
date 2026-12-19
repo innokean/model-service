@@ -642,6 +642,76 @@ describe("HTTP end-to-end (chat, exclusivity, audio, blobs, sd+cli tasks, upstre
         const sseText = await hermesOk.text();
         assert.match(sseText, /"model":"qwen-chat"/);
         assert.match(sseText, /\[DONE\]/);
+
+        // Dynamic /api/pins: create, list, renew, 403 ownership, 503 insufficient_vram protection,
+        // SSE /hold crash-cleanup on abort, and DELETE ?unload=immediate.
+        const pinCreate = await fetch(`${base}/api/pins`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "X-Client-Id": "hermes" },
+          body: JSON.stringify({ model: "qwen-chat", ttlMs: 30_000, onRelease: "immediate" }),
+        });
+        assert.equal(pinCreate.status, 201);
+        const createdPin = (await pinCreate.json()) as { id: string; client: string; entryId: string; expiresAt: number };
+        assert.equal(createdPin.client, "hermes");
+        assert.equal(createdPin.entryId, "qwen");
+
+        const pinsList = (await (await fetch(`${base}/api/pins`, { headers: { "X-Client-Id": "modelctl" } })).json()) as { pins: { id: string }[] };
+        assert.equal(pinsList.pins.length, 1);
+        assert.equal(pinsList.pins[0]!.id, createdPin.id);
+
+        // Renew by owner succeeds; renew/delete by another client is 403.
+        const renewed = await fetch(`${base}/api/pins/${createdPin.id}/renew`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "X-Client-Id": "hermes" },
+          body: JSON.stringify({ ttlMs: 60_000 }),
+        });
+        assert.equal(renewed.status, 200);
+        const wrongOwner = await fetch(`${base}/api/pins/${createdPin.id}`, {
+          method: "DELETE",
+          headers: { "X-Client-Id": "intruder" },
+        });
+        assert.equal(wrongOwner.status, 403);
+
+        // While qwen is pinned on gpu0, requesting medgemma on gpu0 fails fast with 503 insufficient_vram.
+        const blocked = await fetch(`${base}/v1/chat/completions`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "X-Client-Id": "hermes" },
+          body: JSON.stringify({ model: "medgemma-chat", messages: [{ role: "user", content: "evict?" }] }),
+        });
+        assert.equal(blocked.status, 503);
+        const blockedBody = (await blocked.json()) as { error: { type?: string; message: string } };
+        assert.equal(blockedBody.error.type, "insufficient_vram");
+
+        // Attach SSE /hold stream, verify initial `event: pinned`, then abort (simulating client crash) -> instant release!
+        const ac = new AbortController();
+        const holdRes = await fetch(`${base}/api/pins/${createdPin.id}/hold`, {
+          headers: { "X-Client-Id": "hermes" },
+          signal: ac.signal,
+        });
+        assert.equal(holdRes.status, 200);
+        const reader = holdRes.body!.getReader();
+        const firstChunk = new TextDecoder().decode((await reader.read()).value);
+        assert.match(firstChunk, /event: pinned/);
+        ac.abort();
+        reader.cancel().catch(() => {});
+        await new Promise((r) => setTimeout(r, 80));
+        const afterCrash = (await (await fetch(`${base}/api/pins`, { headers: { "X-Client-Id": "modelctl" } })).json()) as { pins: unknown[] };
+        assert.equal(afterCrash.pins.length, 0, "aborting /hold SSE immediately releases the pin");
+
+        // Explicit DELETE /api/pins/:id?unload=immediate
+        const pin2 = (await (
+          await fetch(`${base}/api/pins`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json", "X-Client-Id": "hermes" },
+            body: JSON.stringify({ model: "qwen-chat" }),
+          })
+        ).json()) as { id: string };
+        const del2 = await fetch(`${base}/api/pins/${pin2.id}?unload=immediate`, {
+          method: "DELETE",
+          headers: { "X-Client-Id": "hermes" },
+        });
+        assert.equal(del2.status, 200);
+        assert.equal(((await del2.json()) as { released: boolean }).released, true);
       } finally {
         server.close();
         await tasks.shutdown();

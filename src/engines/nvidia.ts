@@ -29,14 +29,38 @@ const rows = (out: string) =>
     .map((l) => l.split(",").map((c) => c.trim()));
 
 export class NvidiaSmi implements GpuProbe {
-  async resolveDevices(gpus: Record<string, { uuid: string }>): Promise<void> {
-    const available = rows(await run(["--query-gpu=index,uuid", "--format=csv,noheader,nounits"]));
+  async resolveDevices(
+    gpus: Record<string, { uuid: string; capacityMiB?: number }>,
+  ): Promise<void> {
+    const available = rows(
+      await run([
+        "--query-gpu=index,uuid,memory.total",
+        "--format=csv,noheader,nounits",
+      ]),
+    );
     const claimed = new Set<string>();
     for (const [id, gpu] of Object.entries(gpus)) {
-      const matches = available.filter(([index, uuid]) => gpu.uuid === index || gpu.uuid === uuid);
-      if (matches.length !== 1) throw new Error(`${id}: GPU selector ${gpu.uuid} did not identify exactly one GPU`);
+      const matches = available.filter(
+        ([index, uuid]) => gpu.uuid === index || gpu.uuid === uuid,
+      );
+      if (matches.length !== 1)
+        throw new Error(
+          `${id}: GPU selector ${gpu.uuid} did not identify exactly one GPU`,
+        );
       const uuid = matches[0]![1]!;
-      if (claimed.has(uuid)) throw new Error(`${id}: GPU ${uuid} is configured more than once`);
+      const totalMiB = Number(matches[0]![2]);
+      if (claimed.has(uuid))
+        throw new Error(`${id}: GPU ${uuid} is configured more than once`);
+      if (
+        gpu.capacityMiB !== undefined &&
+        Number.isFinite(totalMiB) &&
+        totalMiB > 0 &&
+        gpu.capacityMiB > totalMiB
+      ) {
+        throw new Error(
+          `${id}: capacityMiB (${gpu.capacityMiB}) exceeds GPU total memory (${totalMiB} MiB)`,
+        );
+      }
       claimed.add(uuid);
       gpu.uuid = uuid;
     }

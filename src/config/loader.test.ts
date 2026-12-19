@@ -449,4 +449,122 @@ describe("v2 config loader", () => {
       rmSync(tmp, { recursive: true, force: true });
     }
   });
+
+  it("validates device sharing modes, uniform device claims, budgeted llama-router, and pin policy", () => {
+    const make = (patch: (h: Record<string, any>) => void = () => {}) => {
+      const h = baseHost() as Record<string, any>;
+      h.devices.gpu0 = { kind: "gpu", uuid: "0", sharing: "exclusive", capacityMiB: 31500, reserveMiB: 512 };
+      h.devices.gpu1 = { kind: "gpu", uuid: "1", sharing: "budget", capacityMiB: 15500, reserveMiB: 512 };
+      h.devices.cpu = { kind: "cpu", sharing: "budget", capacityMiB: 65536, reserveMiB: 8192, cpus: "12-19" };
+      h.runtimes.aux = {
+        adapter: "llama-router",
+        binary: "llama",
+        devices: { gpu1: { sharing: "budget", memMiB: 512 } },
+        swapIdleUnloadMs: 120_000,
+      };
+      h.enable["qwen3.8"] = {
+        recipe: "llm/qwen3.8-27b",
+        devices: {
+          gpu0: { sharing: "exclusive", memMiB: 31500 },
+          gpu1: { sharing: "budget", memMiB: 2500 },
+          cpu: { sharing: "budget", memMiB: 32768 },
+        },
+        slots: { count: 1, persist: "none" },
+      };
+      h.enable.lfm3 = { recipe: "audio/lfm3-audio", runtime: "aux", residency: "pinned", memMiB: 2300 };
+      h.enable.pe = { recipe: "pe/qwen-vl-8b", runtime: "aux", residency: "swap", memMiB: 12688 }; // 512 + 2300 + 12688 === 15500
+      h.enable["full-gpu1"] = { recipe: "pe/qwen-vl-8b", devices: { gpu1: { sharing: "exclusive" } } };
+      patch(h);
+      return parseHostConfig(h, "budget.json", { rootDir: repoRoot });
+    };
+
+    const cfg = make();
+    assert.equal(cfg.devices.gpu0!.sharing, "exclusive");
+    assert.equal(cfg.devices.gpu0!.capacityMiB, 31500);
+    assert.equal(cfg.devices.gpu1!.sharing, "budget");
+    assert.equal(cfg.devices.gpu1!.capacityMiB, 15500);
+    assert.equal(cfg.devices.cpu!.sharing, "budget");
+    assert.equal(cfg.devices.cpu!.capacityMiB, 65536);
+
+    const qwen = cfg.enabled["qwen3.8"] as EnabledLlama;
+    assert.deepEqual(qwen.devices, ["gpu0", "gpu1", "cpu"]);
+    assert.deepEqual(qwen.deviceClaims, [
+      { device: "gpu0", sharing: "exclusive", memMiB: 31500 },
+      { device: "gpu1", sharing: "budget", memMiB: 2500 },
+      { device: "cpu", sharing: "budget", memMiB: 32768 },
+    ]);
+    const full = cfg.enabled["full-gpu1"] as EnabledLlama;
+    assert.deepEqual(full.deviceClaims, [{ device: "gpu1", sharing: "exclusive" }]);
+    const aux = cfg.runtimes.aux!;
+    assert.equal(aux.adapter, "llama-router");
+    assert.equal(aux.swapIdleUnloadMs, 120_000);
+    assert.deepEqual(aux.deviceClaims, [{ device: "gpu1", sharing: "budget", memMiB: 512 }]);
+    assert.deepEqual(cfg.policy.pins, { defaultTtlMs: 120_000, maxTtlMs: 600_000 });
+
+    // Exclusive shorthand still normalizes to exclusive claims.
+    assert.deepEqual((cfg.runtimes["sd-main"] as SdRuntimeSpec).deviceClaims, [{ device: "gpu0", sharing: "exclusive" }]);
+
+    // Device sharing validation.
+    assert.throws(() => make((h) => { delete h.devices.gpu1.capacityMiB; }), /devices\.gpu1\.capacityMiB: required/);
+    assert.throws(() => make((h) => { h.devices.gpu1.sharing = "shared"; }), /devices\.gpu1\.sharing: expected "exclusive" or "budget"/);
+
+    // Compatibility matrix & claim boundaries.
+    assert.throws(
+      () => make((h) => { h.enable["qwen3.8"].devices = { gpu0: { sharing: "budget", memMiB: 4000 } }; }),
+      /gpu0.*sharing "exclusive".*cannot accept a "budget" claim/,
+    );
+    assert.throws(
+      () => make((h) => { h.enable["qwen3.8"].devices = { gpu1: { sharing: "budget" } }; }),
+      /memMiB: required when sharing is "budget"/,
+    );
+    assert.throws(
+      () => make((h) => { h.enable["qwen3.8"].devices = { gpu1: { sharing: "budget", memMiB: 15501 } }; }),
+      /15501 exceeds gpu1\.capacityMiB \(15500\)/,
+    );
+    assert.throws(
+      () => make((h) => { h.enable["qwen3.8"].devices = { gpu0: { sharing: "exclusive", memMiB: 31501 } }; }),
+      /31501 exceeds gpu0\.capacityMiB \(31500\)/,
+    );
+    assert.throws(
+      () => make((h) => { h.enable["full-gpu1"].devicePolicy = "first-configured"; }),
+      /first-configured.*requires array shorthand/,
+    );
+    assert.throws(
+      () => make((h) => { h.enable["full-gpu1"].devices = {}; }),
+      /expected at least one device claim/,
+    );
+    assert.throws(
+      () => make((h) => { h.enable["full-gpu1"].devices = { gpu9: { sharing: "exclusive" } }; }),
+      /unknown device\(s\): gpu9/,
+    );
+
+    // Budgeted llama-router model validation (boundary at 15500 vs 15501).
+    assert.throws(
+      () => make((h) => { delete h.enable.pe.memMiB; }),
+      /enable\.pe\.memMiB: required for models attached to budgeted runtime "aux"/,
+    );
+    assert.throws(
+      () => make((h) => { h.enable.pe.memMiB = 12689; }),
+      /enable\.pe\.memMiB:.*exceeds gpu1\.capacityMiB \(15500\)/,
+    );
+    assert.throws(
+      () => make((h) => { h.enable.lfm3.memMiB = 14989; delete h.enable.pe; }),
+      /runtimes\.aux: base memMiB \(512\) \+ pinned models \(14989\) exceeds gpu1\.capacityMiB \(15500\)/,
+    );
+    // An exclusive router on a budgeted device does not require per-model memMiB.
+    const exclRouter = make((h) => {
+      h.runtimes.aux.devices = ["gpu1"];
+      delete h.enable.pe.memMiB;
+      delete h.enable.lfm3.memMiB;
+    });
+    assert.deepEqual(exclRouter.runtimes.aux!.deviceClaims, [{ device: "gpu1", sharing: "exclusive" }]);
+
+    // Pin policy validation.
+    const customPins = make((h) => { h.policy = { pins: { defaultTtlMs: 30_000, maxTtlMs: 90_000 } }; });
+    assert.deepEqual(customPins.policy.pins, { defaultTtlMs: 30_000, maxTtlMs: 90_000 });
+    assert.throws(
+      () => make((h) => { h.policy = { pins: { defaultTtlMs: 90_001, maxTtlMs: 90_000 } }; }),
+      /policy\.pins\.defaultTtlMs.*cannot exceed/,
+    );
+  });
 });

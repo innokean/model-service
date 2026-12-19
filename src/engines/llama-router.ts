@@ -60,13 +60,23 @@ export class RouterClient {
     }
   }
 
-  /** Ensure `model` is loaded; for swap models, unload any other loaded swap model first. */
-  async ensure(model: string): Promise<void> {
+  /** Load `model` without evicting other models (used by budgeted routers where the scheduler handles eviction). */
+  async load(model: string): Promise<void> {
     const spec = this.models[model];
     if (!spec) throw new Error(`no model "${model}" attached to router ${this.inst.targetId}`);
     const states = await this.states();
     if (states[model] === "loaded") return;
-    if (spec.residency === "swap") {
+    if (states[model] !== "loading") await this.call("POST", "/models/load", { model });
+    await this.waitFor(model, "loaded", this.loadTimeoutMs);
+  }
+
+  /** Ensure `model` is loaded; for exclusive routers, swap models unload any other loaded swap model first. */
+  async ensure(model: string, opts: { manageSwap?: boolean } = {}): Promise<void> {
+    const spec = this.models[model];
+    if (!spec) throw new Error(`no model "${model}" attached to router ${this.inst.targetId}`);
+    const states = await this.states();
+    if (states[model] === "loaded") return;
+    if (opts.manageSwap !== false && spec.residency === "swap") {
       for (const [id, s] of Object.entries(states)) {
         if (id !== model && this.models[id]?.residency === "swap" && (s === "loaded" || s === "loading")) {
           await this.unload(id);

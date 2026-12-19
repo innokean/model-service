@@ -12,6 +12,7 @@ function llamaEntry(patch: Partial<EnabledLlama> = {}): EnabledLlama {
     binaryPath: "/usr/bin/llama-server",
     name: "Qwen",
     devices: ["gpu0"],
+    deviceClaims: [{ device: "gpu0", sharing: "exclusive" }],
     devicePolicy: "all",
     declaredDevices: ["gpu0"],
     files: {},

@@ -21,7 +21,9 @@ import {
 import type {
   CliInputDef,
   CliOutputDef,
+  DeviceClaim,
   DevicePolicy,
+  DeviceSharing,
   DeviceSpec,
   EnabledCli,
   EnabledEntry,
@@ -477,26 +479,101 @@ function parseSlots(raw: unknown, fallback: SlotsSpec, at: string): SlotsSpec {
   };
 }
 
+function parseDeviceSharing(
+  o: Json,
+  key: string,
+  at: string,
+  def?: DeviceSharing,
+): DeviceSharing {
+  const v = o[key];
+  if (v === undefined && def !== undefined) return def;
+  if (v !== "exclusive" && v !== "budget")
+    throw new ConfigError(`${at}.${key}: expected "exclusive" or "budget"`);
+  return v;
+}
+
 function parseDevicePlacement(
   o: Json,
   devices: Record<string, DeviceSpec>,
   at: string,
 ): {
   devices: string[];
+  deviceClaims: DeviceClaim[];
   declaredDevices: string[];
   devicePolicy: DevicePolicy;
 } {
-  const declaredDevices = strArr(o, "devices", at);
-  if (!declaredDevices.length)
-    throw new ConfigError(
-      `${at}.devices: expected a non-empty array of device ids`,
-    );
   const devicePolicy = (o.devicePolicy ?? "all") as DevicePolicy;
   if (devicePolicy !== "all" && devicePolicy !== "first-configured") {
     throw new ConfigError(
       `${at}.devicePolicy: expected "all" or "first-configured"`,
     );
   }
+  const raw = o.devices;
+  if (raw !== undefined && typeof raw === "object" && raw !== null && !Array.isArray(raw)) {
+    const map = raw as Json;
+    const declaredDevices = Object.keys(map);
+    if (!declaredDevices.length)
+      throw new ConfigError(`${at}.devices: expected at least one device claim`);
+    if (devicePolicy !== "all")
+      throw new ConfigError(
+        `${at}.devicePolicy: "first-configured" requires array shorthand for devices`,
+      );
+    const missing = declaredDevices.filter((d) => !devices[d]);
+    if (missing.length)
+      throw new ConfigError(
+        `${at}.devices: unknown device(s): ${missing.join(", ")}`,
+      );
+    const deviceClaims: DeviceClaim[] = [];
+    for (const devId of declaredDevices) {
+      const claimAt = `${at}.devices.${devId}`;
+      const co = obj(map[devId], claimAt);
+      checkKeys(co, new Set(["sharing", "memMiB"]), claimAt);
+      const sharing = parseDeviceSharing(co, "sharing", claimAt);
+      const memMiB = optInt(co, "memMiB", claimAt, 1);
+      const dev = devices[devId]!;
+      if (sharing === "budget") {
+        if (dev.sharing !== "budget")
+          throw new ConfigError(
+            `${claimAt}.sharing: device "${devId}" has sharing "exclusive" and cannot accept a "budget" claim`,
+          );
+        if (memMiB === undefined)
+          throw new ConfigError(
+            `${claimAt}.memMiB: required when sharing is "budget"`,
+          );
+        if (memMiB > dev.capacityMiB!)
+          throw new ConfigError(
+            `${claimAt}.memMiB: ${memMiB} exceeds ${devId}.capacityMiB (${dev.capacityMiB})`,
+          );
+        deviceClaims.push({ device: devId, sharing: "budget", memMiB });
+      } else {
+        if (
+          memMiB !== undefined &&
+          dev.capacityMiB !== undefined &&
+          memMiB > dev.capacityMiB
+        )
+          throw new ConfigError(
+            `${claimAt}.memMiB: ${memMiB} exceeds ${devId}.capacityMiB (${dev.capacityMiB})`,
+          );
+        deviceClaims.push({
+          device: devId,
+          sharing: "exclusive",
+          ...(memMiB !== undefined ? { memMiB } : {}),
+        });
+      }
+    }
+    return {
+      devices: declaredDevices,
+      deviceClaims,
+      declaredDevices,
+      devicePolicy,
+    };
+  }
+
+  const declaredDevices = strArr(o, "devices", at);
+  if (!declaredDevices.length)
+    throw new ConfigError(
+      `${at}.devices: expected a non-empty array of device ids or a device claims object`,
+    );
   if (devicePolicy === "all") {
     const missing = declaredDevices.filter((d) => !devices[d]);
     if (missing.length)
@@ -506,7 +583,12 @@ function parseDevicePlacement(
     const unique = [...new Set(declaredDevices)];
     if (unique.length !== declaredDevices.length)
       throw new ConfigError(`${at}.devices: duplicate device id`);
-    return { devices: unique, declaredDevices, devicePolicy };
+    return {
+      devices: unique,
+      deviceClaims: unique.map((device) => ({ device, sharing: "exclusive" })),
+      declaredDevices,
+      devicePolicy,
+    };
   }
   const chosen = declaredDevices.find((d) => !!devices[d]);
   if (!chosen) {
@@ -514,7 +596,12 @@ function parseDevicePlacement(
       `${at}.devices: none of [${declaredDevices.join(", ")}] is configured in devices`,
     );
   }
-  return { devices: [chosen], declaredDevices, devicePolicy };
+  return {
+    devices: [chosen],
+    deviceClaims: [{ device: chosen, sharing: "exclusive" }],
+    declaredDevices,
+    devicePolicy,
+  };
 }
 
 function resolveBinary(
@@ -598,7 +685,7 @@ function parsePolicy(raw: unknown): PolicySpec {
   const po = obj(raw ?? {}, "policy");
   checkKeys(
     po,
-    new Set(["exclusivity", "scheduler", "timeouts", "limits"]),
+    new Set(["exclusivity", "scheduler", "timeouts", "limits", "pins"]),
     "policy",
   );
   const ex = obj(po.exclusivity ?? {}, "policy.exclusivity");
@@ -664,6 +751,15 @@ function parsePolicy(raw: unknown): PolicySpec {
     ]),
     "policy.limits",
   );
+
+  const pi = obj(po.pins ?? {}, "policy.pins");
+  checkKeys(pi, new Set(["defaultTtlMs", "maxTtlMs"]), "policy.pins");
+  const defaultTtlMs = int(pi, "defaultTtlMs", "policy.pins", 120_000, 1000);
+  const maxTtlMs = int(pi, "maxTtlMs", "policy.pins", 600_000, 1000);
+  if (defaultTtlMs > maxTtlMs)
+    throw new ConfigError(
+      `policy.pins.defaultTtlMs (${defaultTtlMs}) cannot exceed policy.pins.maxTtlMs (${maxTtlMs})`,
+    );
 
   return {
     exclusivity: {
@@ -733,6 +829,10 @@ function parsePolicy(raw: unknown): PolicySpec {
       ),
       retentionDays: int(lo, "retentionDays", "policy.limits", 7, 0),
       diskFloorMiB: int(lo, "diskFloorMiB", "policy.limits", 20 * 1024, 0),
+    },
+    pins: {
+      defaultTtlMs,
+      maxTtlMs,
     },
   };
 }
@@ -968,6 +1068,8 @@ export function parseHostConfig(
       new Set([
         "kind",
         "uuid",
+        "sharing",
+        "capacityMiB",
         "reserveMiB",
         "home",
         "fallback",
@@ -983,6 +1085,12 @@ export function parseHostConfig(
     const kind = str(o, "kind", at) as "gpu" | "cpu";
     if (kind !== "gpu" && kind !== "cpu")
       throw new ConfigError(`${at}.kind: expected "gpu" or "cpu"`);
+    const sharing = parseDeviceSharing(o, "sharing", at, "exclusive");
+    const capacityMiB = optInt(o, "capacityMiB", at, 1);
+    if (sharing === "budget" && capacityMiB === undefined)
+      throw new ConfigError(
+        `${at}.capacityMiB: required when sharing is "budget"`,
+      );
     const envGpu =
       kind === "gpu"
         ? `MODEL_SERVICE_${id.toUpperCase().replace(/[^A-Z0-9]+/g, "_")}`
@@ -1003,6 +1111,8 @@ export function parseHostConfig(
       id,
       kind,
       uuid,
+      sharing,
+      ...(capacityMiB !== undefined ? { capacityMiB } : {}),
       reserveMiB: int(o, "reserveMiB", at, kind === "gpu" ? 512 : 8192, 0),
       ...(optStr(o, "home", at) !== undefined
         ? { home: optStr(o, "home", at) }
@@ -1106,6 +1216,7 @@ export function parseHostConfig(
           "isolation",
           "readyTimeoutMs",
           "loadTimeoutMs",
+          "swapIdleUnloadMs",
         ]),
         at,
       );
@@ -1126,6 +1237,7 @@ export function parseHostConfig(
         isolation,
         readyTimeoutMs: int(o, "readyTimeoutMs", at, 60_000, 1),
         loadTimeoutMs: int(o, "loadTimeoutMs", at, 120_000, 1),
+        swapIdleUnloadMs: int(o, "swapIdleUnloadMs", at, 0, 0),
       };
       runtimes[id] = spec;
     } else {
@@ -1899,6 +2011,42 @@ export function parseHostConfig(
     }
   }
 
+  // Validate budgeted llama-router runtimes and attached model memMiB budgets
+  for (const rt of Object.values(runtimes)) {
+    if (rt.adapter !== "llama-router") continue;
+    const budgetClaims = rt.deviceClaims.filter(
+      (c): c is { device: string; sharing: "budget"; memMiB: number } =>
+        c.sharing === "budget",
+    );
+    if (!budgetClaims.length) continue;
+    const attached = Object.values(enabled).filter(
+      (e): e is EnabledLlamaRouterModel =>
+        e.adapter === "llama-router-model" && e.runtime === rt.id,
+    );
+    for (const m of attached) {
+      if (m.memMiB === undefined)
+        throw new ConfigError(
+          `enable.${m.id}.memMiB: required for models attached to budgeted runtime "${rt.id}"`,
+        );
+    }
+    const pinnedSum = attached
+      .filter((m) => m.residency === "pinned")
+      .reduce((n, m) => n + m.memMiB!, 0);
+    for (const bc of budgetClaims) {
+      const cap = devices[bc.device]!.capacityMiB!;
+      if (bc.memMiB + pinnedSum > cap)
+        throw new ConfigError(
+          `runtimes.${rt.id}: base memMiB (${bc.memMiB}) + pinned models (${pinnedSum}) exceeds ${bc.device}.capacityMiB (${cap})`,
+        );
+      for (const m of attached) {
+        if (m.residency === "swap" && bc.memMiB + pinnedSum + m.memMiB! > cap)
+          throw new ConfigError(
+            `enable.${m.id}.memMiB: runtime "${rt.id}" base (${bc.memMiB}) + pinned (${pinnedSum}) + ${m.id} (${m.memMiB}) exceeds ${bc.device}.capacityMiB (${cap})`,
+          );
+      }
+    }
+  }
+
   // Validate device home & fallback references
   for (const d of Object.values(devices)) {
     for (const field of ["home", "fallback"] as const) {
@@ -2167,8 +2315,19 @@ export function routerModels(
   );
 }
 
+/** Whether `runtimeId` holds at least one budgeted device claim (scheduler manages per-model VRAM). */
+export function isBudgetedRuntime(
+  cfg: ResolvedConfig,
+  runtimeId: string,
+): boolean {
+  return !!cfg.runtimes[runtimeId]?.deviceClaims.some(
+    (c) => c.sharing === "budget",
+  );
+}
+
 export function routerLanes(cfg: ResolvedConfig, runtimeId: string): string[] {
   const models = routerModels(cfg, runtimeId);
+  if (isBudgetedRuntime(cfg, runtimeId)) return models.map((m) => m.id);
   const hasSwap = models.some((m) => m.residency === "swap");
   return [
     ...(hasSwap ? [SWAP_LANE] : []),
@@ -2176,7 +2335,11 @@ export function routerLanes(cfg: ResolvedConfig, runtimeId: string): string[] {
   ];
 }
 
-export function routerLane(m: EnabledLlamaRouterModel): string {
+export function routerLane(
+  m: EnabledLlamaRouterModel,
+  cfg?: ResolvedConfig,
+): string {
+  if (cfg && isBudgetedRuntime(cfg, m.runtime)) return m.id;
   return m.residency === "pinned" ? m.id : SWAP_LANE;
 }
 
@@ -2259,6 +2422,8 @@ export function launchFingerprint(
       .update(JSON.stringify(parts))
       .digest("hex")
       .slice(0, 16);
+  const claimModes = (claims: DeviceClaim[]) =>
+    claims.map((c) => [c.device, c.sharing]);
   if (kind === "runtime") {
     const rt = cfg.runtimes[id];
     if (!rt) return null;
@@ -2267,14 +2432,14 @@ export function launchFingerprint(
         rt.binaryPath,
         sdArgs(rt),
         rt.env,
-        rt.devices,
+        claimModes(rt.deviceClaims),
         rt.isolation,
       ]);
     return digest([
       rt.binaryPath,
       routerIni(cfg, rt.id),
       rt.env,
-      rt.devices,
+      claimModes(rt.deviceClaims),
       rt.isolation,
       routerModels(cfg, rt.id).map((m) => [m.id, m.residency]),
     ]);
@@ -2287,7 +2452,7 @@ export function launchFingerprint(
         e.binaryPath,
         llamaArgs(e, cfg.slots.dir),
         e.env,
-        e.devices,
+        claimModes(e.deviceClaims),
         e.isolation,
       ]);
     case "http":
@@ -2296,7 +2461,7 @@ export function launchFingerprint(
         e.command,
         Object.values(e.files).map((f) => f.path),
         e.env,
-        e.devices,
+        claimModes(e.deviceClaims),
         e.isolation,
         e.health,
       ]);
@@ -2306,7 +2471,7 @@ export function launchFingerprint(
         e.command,
         Object.values(e.files).map((f) => f.path),
         e.env,
-        e.devices,
+        claimModes(e.deviceClaims),
         e.isolation,
       ]);
     default:
@@ -2366,7 +2531,12 @@ export function reloadBlockers(
     const a = current.devices[id];
     const b = next.devices[id];
     if (!a || !b) out.push(`devices.${id}`);
-    else if (a.kind !== b.kind || a.uuid !== b.uuid || a.cpus !== b.cpus)
+    else if (
+      a.kind !== b.kind ||
+      a.uuid !== b.uuid ||
+      a.cpus !== b.cpus ||
+      a.sharing !== b.sharing
+    )
       out.push(`devices.${id}`);
   }
   return out;

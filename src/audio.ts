@@ -1,5 +1,5 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
-import { routerLane } from "./config/loader.ts";
+import { isBudgetedRuntime, routerLane } from "./config/loader.ts";
 import type { EnabledHttp, EnabledLlamaRouterModel, ResolvedConfig } from "./config/types.ts";
 import { clientForRouter } from "./engines/llama-router.ts";
 import { openAiError, writeDrained } from "./gateway.ts";
@@ -127,8 +127,15 @@ export class Audio {
     res: ServerResponse,
   ): Promise<{ lease: Lease; handle: TaskHandle } | null> {
     const key = entry.adapter === "llama-router-model" ? `runtime:${entry.runtime}` : `http:${entry.id}`;
-    const lane = entry.adapter === "llama-router-model" ? routerLane(entry) : "0";
-    const handle = this.scheduler.enqueue({ key, cls: "chat", lane, client, label });
+    const lane = entry.adapter === "llama-router-model" ? routerLane(entry, this.cfg) : "0";
+    const handle = this.scheduler.enqueue({
+      key,
+      ...(entry.adapter === "llama-router-model" ? { modelId: entry.id } : {}),
+      cls: "chat",
+      lane,
+      client,
+      label,
+    });
     const onClose = () => handle.cancel("client closed the request");
     res.on("close", onClose);
     try {
@@ -191,7 +198,9 @@ export class Audio {
     }, deadlineMs);
     const t0 = Date.now();
     try {
-      if (entry.adapter === "llama-router-model") await clientForRouter(this.cfg, inst).ensure(entry.id);
+      if (entry.adapter === "llama-router-model") {
+        await clientForRouter(this.cfg, inst).ensure(entry.id, { manageSwap: !isBudgetedRuntime(this.cfg, entry.runtime) });
+      }
       const form = new FormData();
       form.set("file", new Blob([new Uint8Array(audio)], { type: kind === "wav" ? "audio/wav" : "audio/mpeg" }), `audio.${kind}`);
       form.set("model", entry.id);
@@ -267,7 +276,9 @@ export class Audio {
     let bytes = 0;
     let firstMs: number | null = null;
     try {
-      if (entry.adapter === "llama-router-model") await clientForRouter(this.cfg, inst).ensure(entry.id);
+      if (entry.adapter === "llama-router-model") {
+        await clientForRouter(this.cfg, inst).ensure(entry.id, { manageSwap: !isBudgetedRuntime(this.cfg, entry.runtime) });
+      }
       alive();
       const upstreamPath = entry.adapter === "llama-router-model" ? "/tts" : "/v1/audio/speech";
       const up = await fetch(`${inst.baseUrl}${upstreamPath}`, {

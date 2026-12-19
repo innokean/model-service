@@ -117,6 +117,55 @@ describe("online reload", () => {
       "devices.gpu0",
       "devices.gpu1",
     ]);
+
+    // Switching device sharing mode is a reload blocker; tuning capacityMiB, memMiB, or swapIdleUnloadMs reloads online.
+    const budgeted = makeConfig((raw) => {
+      raw.devices.gpu1 = { kind: "gpu", uuid: "GPU-1", sharing: "budget", capacityMiB: 15500, reserveMiB: 512 };
+      raw.runtimes.aux = {
+        adapter: "llama-router",
+        binary: "llama",
+        devices: { gpu1: { sharing: "budget", memMiB: 512 } },
+        swapIdleUnloadMs: 60_000,
+      };
+      raw.enable.lfm3 = { recipe: "audio/lfm3-audio", runtime: "aux", memMiB: 2300 };
+    });
+    const tuned = makeConfig((raw) => {
+      raw.devices.gpu1 = { kind: "gpu", uuid: "GPU-1", sharing: "budget", capacityMiB: 15000, reserveMiB: 512 };
+      raw.runtimes.aux = {
+        adapter: "llama-router",
+        binary: "llama",
+        devices: { gpu1: { sharing: "budget", memMiB: 600 } },
+        swapIdleUnloadMs: 120_000,
+      };
+      raw.enable.lfm3 = { recipe: "audio/lfm3-audio", runtime: "aux", memMiB: 2500 };
+    });
+    assert.deepEqual(reloadBlockers(budgeted, tuned), []);
+    assert.equal(
+      launchFingerprint(tuned, "runtime:aux"),
+      launchFingerprint(budgeted, "runtime:aux"),
+      "calibrating memMiB / swapIdleUnloadMs must not restart a running engine",
+    );
+
+    const modeSwapped = makeConfig((raw) => {
+      raw.devices.gpu1 = { kind: "gpu", uuid: "GPU-1", sharing: "budget", capacityMiB: 15500, reserveMiB: 512 };
+      raw.runtimes.aux = {
+        adapter: "llama-router",
+        binary: "llama",
+        devices: { gpu1: { sharing: "exclusive" } },
+      };
+      raw.enable.lfm3 = { recipe: "audio/lfm3-audio", runtime: "aux" };
+    });
+    assert.notEqual(
+      launchFingerprint(modeSwapped, "runtime:aux"),
+      launchFingerprint(budgeted, "runtime:aux"),
+      "switching a claim between exclusive and budget must restart the engine",
+    );
+
+    const sharingChanged = makeConfig((raw) => {
+      raw.devices.gpu0.sharing = "budget";
+      raw.devices.gpu0.capacityMiB = 31500;
+    });
+    assert.deepEqual(reloadBlockers(base, sharingChanged), ["devices.gpu0"]);
   });
 
   it("lists the host paths each engine reads", () => {

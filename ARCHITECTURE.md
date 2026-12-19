@@ -234,7 +234,7 @@ On start the service binds an abstract Unix socket whose name is fixed. If anoth
 
 ### 6.2 Level 1: device ownership
 
-**One engine per device, no co-residency.** Two engines never share a GPU. The alternative, packing several models on one GPU when they fit, was rejected for v1 because it turns every switch into a memory-planning problem, makes failures entangled, and defeats the simple invariant that lets the scheduler reason about devices as whole units. Cheap intra-process switching is still available through runtimes, which is where co-residency belongs.
+**Exclusive by default, opt-in budgeted co-residency.** Every device defaults to `"sharing": "exclusive"` (at most one engine owns the device at a time). An operator may opt a device into `"sharing": "budget"` with a declared `capacityMiB` so multiple engines (such as a vision sidecar alongside a `llama-router` runtime) can share that device within an explicit memory budget, backed by union PID attribution and pre-launch `freeMiB >= needMiB + reserveMiB` headroom checks. When a budgeted device is full, the scheduler evicts idle unpinned residents one step at a time in tiered order (router swap sub-models, then single-device engines, then multi-device engines) and fails fast with `503 insufficient_vram` when active pins (static or via `/api/pins`) leave too little room.
 
 **Multi-device engines claim atomically.** An engine declared on two GPUs either gets both or waits. The scheduler never leaves a device half-claimed.
 
@@ -535,7 +535,8 @@ How the intended uses map onto the pieces above.
 
 | Decision | Alternative considered | Why this way |
 | --- | --- | --- |
-| Strict one engine per device | Co-locate small models on one GPU | Keeps devices whole units for the scheduler; co-residency is offered inside runtimes where the process controls memory. |
+| Exclusive by default with opt-in `sharing: "budget"` | Unrestricted co-residency everywhere | Primary GPUs stay simple single-owner units; secondary GPUs or CPUs can opt into explicit `capacityMiB`/`memMiB` budgets with tiered eviction and live headroom checks. |
+| Dynamic pins via TTL + SSE `/hold` | Track client OS PIDs | Avoids PID reuse and namespace/remote fragility; active requests auto-renew pins and SSE disconnect cleans up immediately on crash. |
 | Pure scheduling rule over a snapshot | Event-driven decisions inside the device pool | A pure function is testable without hardware and every decision is explainable from its inputs. |
 | Draining instead of killing on preemption | Abort batch work for chat | A nearly finished render is worth more than seconds of latency; chat still skips the queue. |
 | Verified switches (memory freed, no foreign PIDs) | Stop then start immediately | Avoids half-loaded models and silent CPU fallback after the driver's delayed release. |
@@ -557,6 +558,8 @@ How the intended uses map onto the pieces above.
 | --- | --- | --- |
 | idleReturnMs | 90 s | Idle time before a device returns to lastChat / home / fallback (immediate when the device is empty). |
 | idleUnloadMs (per device) | off | Idle time before a device without a home stops its resident engine and forgets lastChat. |
+| swapIdleUnloadMs (per `llama-router`) | off | Idle time before unpinned swap sub-models unload while the router and pinned models remain warm. |
+| pins.defaultTtlMs / maxTtlMs | 2 min / 10 min | Default and maximum TTL for dynamic `/api/pins` reservations (auto-renewed on client activity, paused while `/hold` SSE is open). |
 | chatLingerMs | 5 s | After a chat with tool calls, batch work waits this long before taking the device. |
 | holdMs | 15 s | How long a resident engine is held for pending dependent work on the same devices. |
 | holdRemoteMs | 10 min | Same, when every dependency runs on other devices. |

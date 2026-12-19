@@ -1,14 +1,24 @@
 import { randomUUID } from "node:crypto";
-import { launchFingerprint, routerLanes } from "../config/loader.ts";
-import type { Cls, ResolvedConfig } from "../config/types.ts";
+import { isBudgetedRuntime, launchFingerprint, routerLane, routerLanes, routerModels } from "../config/loader.ts";
+import type { Cls, DeviceClaim, EnabledLlamaRouterModel, ResolvedConfig } from "../config/types.ts";
 import type { EngineManager, Instance } from "../engines/adapter.ts";
 import { sleep } from "../engines/proc.ts";
 import type { Log } from "../log.ts";
 import { DeviceError, DevicePool, type DeviceSlot } from "./devices.ts";
 import { ExclusivityGuard, RejectedError } from "./exclusivity.ts";
-import { decideCluster, type Action, type ClusterView, type DeviceView, type TaskView } from "./rule.ts";
+import { PinManager, type PinRecord, type PinReleaseMode, type PinView } from "./pins.ts";
+import {
+  decideCluster,
+  type Action,
+  type ClusterView,
+  type DeviceView,
+  type ResidentView,
+  type SubModelView,
+  type TaskView,
+} from "./rule.ts";
 
 export { RejectedError } from "./exclusivity.ts";
+export type { PinReleaseMode, PinView } from "./pins.ts";
 
 /** Backoff between rechecks of a degraded device: 1, 2, 5, 10, then 30 s. */
 export function recheckDelay(failures: number): number {
@@ -20,6 +30,8 @@ export interface TaskSpec {
   key: string;
   /** Optional sub-group for batching within one resident engine (e.g. sd recipe id). */
   groupKey?: string;
+  /** llama-router sub-model id (used for budgeted sub-model load/unload tracking). */
+  modelId?: string;
   cls: Cls;
   /** Lane/slot on the engine; default "0". */
   lane?: string;
@@ -54,6 +66,7 @@ interface Task {
   id: string;
   spec: TaskSpec;
   devices: string[];
+  claims: DeviceClaim[];
   lane: string;
   state: TaskState;
   enqueuedAt: number;
@@ -71,12 +84,19 @@ interface DeviceRuntime {
   started: number;
   switchOrdinal: number;
   currentGroup: string | null;
-  running: Map<string, string>; // lane -> task id
-  /** Online reload is stopping this device's engine: queued work waits instead of being rejected. */
+  /** Active leases keyed by `${engineKey}\0${lane}` -> task id (supports co-resident engines on budgeted devices). */
+  running: Map<string, string>;
+  /** Last time each resident key became idle on this device. */
+  residentIdleSince: Map<string, number>;
+  /** Active leases per router sub-model (`${engineKey}\0${modelId}` -> count). */
+  subModelRunning: Map<string, number>;
+  /** Last time each router sub-model became idle (`${engineKey}\0${modelId}` -> timestamp). */
+  subModelIdleSince: Map<string, number>;
+  /** Online reload is stopping a stale engine on this device: queued work waits instead of being rejected. */
   reloading: boolean;
   lastChat: { key: string; endedAt: number; toolCalls: boolean } | null;
   eager: { key: string; devices: string[]; cls: Cls } | null;
-  prewarm: { key: string; devices: string[]; cls: Cls; setAt: number } | null;
+  prewarm: { key: string; devices: string[]; claims: DeviceClaim[]; cls: Cls; setAt: number } | null;
   idleSince: number;
   holdSince: number | null;
   failedKeys: Set<string>;
@@ -87,6 +107,7 @@ export class Scheduler {
   private cfg: ResolvedConfig;
   private readonly pool: DevicePool;
   private readonly exclusivity: ExclusivityGuard;
+  private readonly pins: PinManager;
   private readonly log: Log;
   private readonly unavailable: Map<string, string>;
   private readonly now: () => number;
@@ -94,6 +115,8 @@ export class Scheduler {
   private readonly devs = new Map<string, DeviceRuntime>();
   private readonly sessionKeys = new Map<string, { key: string; devices: string[] }>();
   private readonly timers = new Map<string, NodeJS.Timeout>();
+  /** Targets marked for immediate unload after a pin released with onRelease:"immediate". */
+  private readonly immediateUnloads = new Set<string>();
   private closed = false;
 
   constructor(
@@ -106,6 +129,11 @@ export class Scheduler {
     this.cfg = cfg;
     this.pool = new DevicePool(cfg, engines, log);
     this.exclusivity = new ExclusivityGuard(cfg.policy.exclusivity, now);
+    this.pins = new PinManager(
+      cfg.policy.pins,
+      (pin, mode, reason) => this.handlePinReleased(pin, mode, reason),
+      now,
+    );
     this.log = log;
     this.unavailable = unavailable;
     this.now = now;
@@ -116,6 +144,9 @@ export class Scheduler {
         switchOrdinal: 0,
         currentGroup: null,
         running: new Map(),
+        residentIdleSince: new Map(),
+        subModelRunning: new Map(),
+        subModelIdleSince: new Map(),
         reloading: false,
         lastChat: null,
         eager: null,
@@ -129,8 +160,52 @@ export class Scheduler {
     this.pool.onChange = () => this.pump();
   }
 
-  /** Resolve engine key to its claimed device list and valid lanes. */
-  resolveKey(key: string): { devices: string[]; lanes: string[] } {
+  private handlePinReleased(pin: PinRecord, mode: PinReleaseMode, reason: string) {
+    this.log("pin.released", {
+      id: pin.id,
+      client: pin.client,
+      entryId: pin.entryId,
+      key: pin.key,
+      ...(pin.modelId ? { modelId: pin.modelId } : {}),
+      mode,
+      reason,
+    });
+    // Reference-counted: if another dynamic pin or static config pin still holds it, do nothing.
+    if (pin.modelId) {
+      if (this.isStaticPinnedSubModel(pin.key, pin.modelId) || this.pins.isSubModelPinned(pin.key, pin.modelId)) {
+        return;
+      }
+      const subKey = `${pin.key}\0${pin.modelId}`;
+      const t = this.now();
+      for (const devId of pin.devices) {
+        this.devs.get(devId)?.subModelIdleSince.set(subKey, t);
+      }
+      if (mode === "immediate") this.immediateUnloads.add(subKey);
+    } else {
+      if (this.pins.isEnginePinned(pin.key)) return;
+      const t = this.now();
+      for (const devId of pin.devices) {
+        this.devs.get(devId)?.residentIdleSince.set(pin.key, t);
+      }
+      if (mode === "immediate") this.immediateUnloads.add(pin.key);
+    }
+    this.pump();
+  }
+
+  private isStaticPinnedSubModel(runtimeKey: string, modelId: string): boolean {
+    if (!runtimeKey.startsWith("runtime:")) return false;
+    const e = this.cfg.enabled[modelId];
+    return e?.adapter === "llama-router-model" && e.runtime === runtimeKey.slice("runtime:".length) && e.residency === "pinned";
+  }
+
+  /** Devices guarded by ExclusivityGuard: under per-device mode, budgeted devices are shared across clients. */
+  private exclusivityDevices(devices: string[]): string[] {
+    if (this.cfg.policy.exclusivity.mode !== "per-device") return devices;
+    return devices.filter((id) => this.cfg.devices[id]?.sharing !== "budget");
+  }
+
+  /** Resolve engine key to its claimed devices, claims, and valid lanes. */
+  resolveKey(key: string): { devices: string[]; claims: DeviceClaim[]; lanes: string[] } {
     const colon = key.indexOf(":");
     if (colon <= 0) throw new RejectedError(400, `invalid engine key "${key}"`);
     const kind = key.slice(0, colon);
@@ -138,17 +213,73 @@ export class Scheduler {
     if (kind === "runtime") {
       const rt = this.cfg.runtimes[id];
       if (!rt) throw new RejectedError(400, `unknown runtime "${id}"`);
-      return { devices: rt.devices, lanes: rt.adapter === "llama-router" ? routerLanes(this.cfg, rt.id) : ["0"] };
+      return {
+        devices: rt.devices,
+        claims: rt.deviceClaims,
+        lanes: rt.adapter === "llama-router" ? routerLanes(this.cfg, rt.id) : ["0"],
+      };
     }
     if (kind === "llama" || kind === "http" || kind === "cli") {
       const e = this.cfg.enabled[id];
       if (!e || e.adapter !== kind) throw new RejectedError(400, `"${id}" is not an enabled ${kind} entry`);
       return {
         devices: e.devices,
+        claims: e.deviceClaims,
         lanes: e.adapter === "llama" ? Array.from({ length: e.slots.count }, (_, i) => String(i)) : ["0"],
       };
     }
     throw new RejectedError(400, `unsupported engine key "${key}"`);
+  }
+
+  /** Resolve a published model name or enabled entry id into a pinnable target. */
+  private resolvePinTarget(model: string): {
+    entryId: string;
+    key: string;
+    modelId?: string;
+    devices: string[];
+    lane: string;
+    memMiB: number;
+  } {
+    const oa = this.cfg.endpoints.openai;
+    const entryId =
+      oa.chat[model] ??
+      oa.embeddings[model] ??
+      oa.stt[model] ??
+      oa.tts[model] ??
+      (this.cfg.enabled[model] ? model : undefined);
+    if (!entryId) throw new RejectedError(404, `unknown model "${model}"`);
+    const entry = this.cfg.enabled[entryId]!;
+    if (entry.adapter === "cli" || entry.adapter === "sd-recipe") {
+      throw new RejectedError(400, `"${model}" (${entry.adapter}) cannot be pinned`);
+    }
+    const why =
+      this.unavailable.get(entry.id) ??
+      (entry.adapter === "llama-router-model" ? this.unavailable.get(`runtime:${entry.runtime}`) : undefined);
+    if (why) throw new RejectedError(503, `model "${model}" is unavailable: ${why}`);
+
+    if (entry.adapter === "llama-router-model") {
+      const rt = this.cfg.runtimes[entry.runtime]!;
+      return {
+        entryId: entry.id,
+        key: `runtime:${entry.runtime}`,
+        modelId: entry.id,
+        devices: rt.devices,
+        lane: routerLane(entry, this.cfg),
+        memMiB: entry.memMiB ?? 0,
+      };
+    }
+    const key = `${entry.adapter}:${entry.id}`;
+    const memMiB = entry.deviceClaims.reduce(
+      (n, c) => n + (c.memMiB ?? this.cfg.devices[c.device]?.capacityMiB ?? 0),
+      0,
+    );
+    return {
+      entryId: entry.id,
+      key,
+      devices: entry.devices,
+      lane: "0",
+      memMiB,
+    };
   }
 
   /** Map a device's home/fallback name (runtime id or enabled entry id) to its engine key. */
@@ -172,20 +303,113 @@ export class Scheduler {
   }
 
   private describeHeld(devices: string[] = []): string {
-    const active = [...this.devs.values()]
-      .filter((d) => d.slot.currentKey && (!devices.length || devices.includes(d.slot.id)))
-      .map((d) => `${d.slot.id}: ${d.slot.currentKey}`);
+    const active: string[] = [];
+    for (const d of this.devs.values()) {
+      if (devices.length && !devices.includes(d.slot.id)) continue;
+      if (d.slot.residents.size) {
+        active.push(`${d.slot.id}: ${[...d.slot.residents.keys()].join("+")}`);
+      }
+    }
     return active.join(", ");
   }
 
   /** Fail fast on exclusivity before doing work for `client`; `key` scopes the check to that engine's devices. */
   checkClient(client: string, key?: string) {
-    const devices = key ? this.resolveKey(key).devices : undefined;
+    const devices = key ? this.exclusivityDevices(this.resolveKey(key).devices) : undefined;
     this.exclusivity.checkAndTouch(client, devices, (held) => this.describeHeld(held));
+    this.pins.touchClient(client);
   }
 
   releaseClient(client?: string, force = false) {
-    return this.exclusivity.release(client, force);
+    const res = this.exclusivity.release(client, force);
+    const releasedPins = this.pins.releaseClient(client, { force });
+    if (releasedPins === 0) return res;
+    if (!res.released) {
+      return { released: true, previous: client ?? res.previous, releasedPins };
+    }
+    return { ...res, releasedPins };
+  }
+
+  /** Pin an enabled model (loading it if needed) and keep it resident until unpinned or TTL/stream expiry. */
+  async createPin(opts: {
+    model: string;
+    client: string;
+    ttlMs?: number;
+    onRelease?: PinReleaseMode;
+  }): Promise<PinView> {
+    if (this.closed) throw new RejectedError(503, "model-service is shutting down", 10_000);
+    const target = this.resolvePinTarget(opts.model);
+    const ttlMs = this.pins.validateTtl(opts.ttlMs);
+    const onRelease = this.pins.validateReleaseMode(opts.onRelease);
+    this.checkClient(opts.client, target.key);
+
+    // Clear any pending immediate unload for this target.
+    if (target.modelId) this.immediateUnloads.delete(`${target.key}\0${target.modelId}`);
+    else this.immediateUnloads.delete(target.key);
+
+    // Fast path: client already holds a pin on this entry and it is currently resident/loaded.
+    const existing = this.pins.findByClientAndEntry(opts.client, target.entryId);
+    const alreadyResident = target.devices.every((devId) => {
+      const r = this.devs.get(devId)?.slot.residents.get(target.key);
+      if (!r || !r.instance) return false;
+      return !target.modelId || r.subModels.has(target.modelId);
+    });
+    if (existing && alreadyResident) {
+      const { pin } = this.pins.addOrUpdate({ ...target, client: opts.client, ttlMs, onRelease });
+      return this.pins.view(pin);
+    }
+
+    // Activate through the normal scheduler pipeline so admission, eviction, live VRAM verification,
+    // and 503 insufficient_vram checks go through one source of truth.
+    const handle = this.enqueue({
+      key: target.key,
+      modelId: target.modelId,
+      cls: "interactive",
+      lane: target.lane,
+      client: opts.client,
+      label: `pin ${target.entryId}`,
+    });
+    const lease = await handle.granted;
+    // Register the pin BEFORE releasing the activation lease so nothing can evict it in the gap.
+    let view: PinView;
+    try {
+      const { pin } = this.pins.addOrUpdate({ ...target, client: opts.client, ttlMs, onRelease });
+      this.log("pin.created", {
+        id: pin.id,
+        client: pin.client,
+        entryId: pin.entryId,
+        key: pin.key,
+        ...(pin.modelId ? { modelId: pin.modelId } : {}),
+        memMiB: pin.memMiB,
+        ttlMs: pin.ttlMs,
+        onRelease: pin.onRelease,
+      });
+      view = this.pins.view(pin);
+    } finally {
+      lease.release();
+    }
+    return view;
+  }
+
+  renewPin(id: string, client: string, ttlMs?: number): PinView {
+    const exempt = this.cfg.policy.exclusivity.exemptClients.includes(client);
+    return this.pins.renew(id, client, { exempt, ttlMs });
+  }
+
+  releasePin(id: string, client: string, mode?: PinReleaseMode): { released: boolean; id: string } {
+    const exempt = this.cfg.policy.exclusivity.exemptClients.includes(client);
+    const pin = this.pins.release(id, { client, exempt, mode, reason: "explicit" });
+    if (!pin) throw new RejectedError(404, `pin "${id}" not found`);
+    return { released: true, id: pin.id };
+  }
+
+  attachPinHold(id: string, client: string, onCloseRemote: () => void) {
+    const exempt = this.cfg.policy.exclusivity.exemptClients.includes(client);
+    return this.pins.attachHold(id, client, onCloseRemote, exempt);
+  }
+
+  listPins(): PinView[] {
+    return this.pins.list();
   }
 
   noteSession(sessionId: string, key: string) {
@@ -198,14 +422,14 @@ export class Scheduler {
   prewarm(key: string, cls: Cls = "interactive", client?: string): boolean {
     if (!this.cfg.policy.scheduler.overlapRemotePrewarm) return false;
     if (client) this.checkClient(client, key);
-    const { devices } = this.resolveKey(key);
+    const { devices, claims } = this.resolveKey(key);
     const now = this.now();
     for (const id of devices) {
       const d = this.devs.get(id);
       if (!d || !d.slot.available) return false;
     }
     for (const id of devices) {
-      this.devs.get(id)!.prewarm = { key, devices, cls, setAt: now };
+      this.devs.get(id)!.prewarm = { key, devices, claims, cls, setAt: now };
     }
     this.pump();
     return true;
@@ -213,12 +437,19 @@ export class Scheduler {
 
   enqueue(spec: TaskSpec): TaskHandle {
     if (this.closed) throw new RejectedError(503, "model-service is shutting down", 10_000);
-    const { devices, lanes } = this.resolveKey(spec.key);
+    const { devices, claims, lanes } = this.resolveKey(spec.key);
     const lane = spec.lane ?? "0";
     if (!lanes.includes(lane)) throw new RejectedError(400, `${spec.key} has no lane "${lane}"`);
     for (const id of devices) this.admissible(this.devs.get(id)!);
 
-    const endExclusivity = spec.client ? this.exclusivity.beginLease(spec.client, devices, (held) => this.describeHeld(held)) : () => {};
+    const endExclusivity = spec.client
+      ? this.exclusivity.beginLease(spec.client, this.exclusivityDevices(devices), (held) => this.describeHeld(held))
+      : () => {};
+    if (spec.client) this.pins.touchClient(spec.client);
+
+    // A fresh request for a target cancels any pending immediate unload on that target.
+    if (spec.modelId) this.immediateUnloads.delete(`${spec.key}\0${spec.modelId}`);
+    else this.immediateUnloads.delete(spec.key);
 
     let resolve!: (l: Lease) => void;
     let reject!: (e: Error) => void;
@@ -229,6 +460,7 @@ export class Scheduler {
       id: randomUUID(),
       spec,
       devices,
+      claims,
       lane,
       state: "blocked",
       enqueuedAt: this.now(),
@@ -280,16 +512,38 @@ export class Scheduler {
     this.finish(t, "cancelled", new RejectedError(499, reason));
   }
 
+  private runningForKey(d: DeviceRuntime, key: string): number {
+    const prefix = `${key}\0`;
+    let n = 0;
+    for (const k of d.running.keys()) {
+      if (k.startsWith(prefix)) n++;
+    }
+    return n;
+  }
+
   private finish(t: Task, state: "done" | "failed" | "cancelled", error?: Error) {
     const wasRunning = t.state === "running";
     t.state = state;
     t.endExclusivity();
     if (error) t.reject(error);
     if (wasRunning) {
+      const now = this.now();
+      const runKey = `${t.spec.key}\0${t.lane}`;
+      const subKey = t.spec.modelId ? `${t.spec.key}\0${t.spec.modelId}` : null;
       for (const devId of t.devices) {
         const d = this.devs.get(devId)!;
-        d.running.delete(t.lane);
-        if (d.running.size === 0) d.idleSince = this.now();
+        d.running.delete(runKey);
+        if (d.running.size === 0) d.idleSince = now;
+        if (this.runningForKey(d, t.spec.key) === 0) d.residentIdleSince.set(t.spec.key, now);
+        if (subKey) {
+          const left = Math.max(0, (d.subModelRunning.get(subKey) ?? 1) - 1);
+          if (left === 0) {
+            d.subModelRunning.delete(subKey);
+            d.subModelIdleSince.set(subKey, now);
+          } else {
+            d.subModelRunning.set(subKey, left);
+          }
+        }
       }
       if (t.spec.key.startsWith("cli:")) {
         this.pool.releaseCli(t.spec.key, t.devices);
@@ -326,15 +580,18 @@ export class Scheduler {
 
   private grant(t: Task) {
     const firstDev = this.devs.get(t.devices[0]!)!;
-    const inst = firstDev.slot.instance;
+    const inst = firstDev.slot.residents.get(t.spec.key)?.instance ?? null;
     t.state = "running";
     t.startedAt = this.now();
+    const runKey = `${t.spec.key}\0${t.lane}`;
+    const subKey = t.spec.modelId ? `${t.spec.key}\0${t.spec.modelId}` : null;
     for (const devId of t.devices) {
       const d = this.devs.get(devId)!;
-      d.running.set(t.lane, t.id);
+      d.running.set(runKey, t.id);
       d.started++;
       d.holdSince = null;
       if (t.spec.groupKey) d.currentGroup = t.spec.groupKey;
+      if (subKey) d.subModelRunning.set(subKey, (d.subModelRunning.get(subKey) ?? 0) + 1);
     }
     let released = false;
     t.resolve({
@@ -362,9 +619,9 @@ export class Scheduler {
     });
   }
 
-  private returnTarget(d: DeviceRuntime): { key: string; devices: string[] } | null {
-    const candidates: ({ key: string; devices: string[] } | null)[] = [
-      d.lastChat ? { key: d.lastChat.key, devices: this.resolveKey(d.lastChat.key).devices } : null,
+  private returnTarget(d: DeviceRuntime): { key: string; devices: string[]; claims?: DeviceClaim[] } | null {
+    const candidates: ({ key: string; devices: string[]; claims?: DeviceClaim[] } | null)[] = [
+      d.lastChat ? { key: d.lastChat.key, ...this.resolveKey(d.lastChat.key) } : null,
       this.targetKey(d.slot.spec.home),
       this.targetKey(d.slot.spec.fallback),
     ];
@@ -389,11 +646,32 @@ export class Scheduler {
         const mySet = new Set(t.devices);
         remote = deps.every((d) => d!.devices.every((devId) => !mySet.has(devId)));
       }
+
+      let subModel: TaskView["subModel"];
+      let startupMemMiB: number | undefined;
+      if (t.spec.key.startsWith("runtime:")) {
+        const rtId = t.spec.key.slice("runtime:".length);
+        const rt = this.cfg.runtimes[rtId];
+        if (rt?.adapter === "llama-router" && isBudgetedRuntime(this.cfg, rtId)) {
+          const attached = routerModels(this.cfg, rtId);
+          startupMemMiB = attached.filter((m) => m.residency === "pinned").reduce((n, m) => n + (m.memMiB ?? 0), 0);
+          if (t.spec.modelId) {
+            const m = this.cfg.enabled[t.spec.modelId] as EnabledLlamaRouterModel | undefined;
+            if (m && m.adapter === "llama-router-model") {
+              subModel = { id: m.id, memMiB: m.memMiB ?? 0, staticPinned: m.residency === "pinned" };
+            }
+          }
+        }
+      }
+
       tasks.push({
         id: t.id,
         key: t.spec.key,
         ...(t.spec.groupKey ? { groupKey: t.spec.groupKey } : {}),
         devices: t.devices,
+        claims: t.claims,
+        ...(subModel ? { subModel } : {}),
+        ...(startupMemMiB !== undefined ? { startupMemMiB } : {}),
         cls: t.spec.cls,
         lane: t.lane,
         enqueuedAt: t.enqueuedAt,
@@ -408,11 +686,68 @@ export class Scheduler {
     for (const d of this.devs.values()) {
       const cur = d.slot.currentKey;
       const allLanes = cur ? this.resolveKey(cur).lanes : [];
-      const freeLanes = cur ? allLanes.filter((l) => !d.running.has(l)) : [];
+      const freeLanes = cur ? allLanes.filter((l) => !d.running.has(`${cur}\0${l}`)) : [];
+
+      const residents: ResidentView[] = [];
+      for (const r of d.slot.residents.values()) {
+        const rInfo = this.resolveKey(r.key);
+        const rFreeLanes = rInfo.lanes.filter((l) => !d.running.has(`${r.key}\0${l}`));
+        const rRunning = this.runningForKey(d, r.key);
+        const rt = r.key.startsWith("runtime:") ? this.cfg.runtimes[r.key.slice("runtime:".length)] : undefined;
+        let subModels: SubModelView[] | undefined;
+        let swapIdleUnloadMs: number | undefined;
+        if (rt?.adapter === "llama-router") {
+          swapIdleUnloadMs = rt.swapIdleUnloadMs;
+          subModels = [];
+          for (const [mid, memMiB] of r.subModels) {
+            const subKey = `${r.key}\0${mid}`;
+            const staticPinned = d.slot.spec.sharing === "budget" && this.isStaticPinnedSubModel(r.key, mid);
+            const pinned = staticPinned || this.pins.isSubModelPinned(r.key, mid);
+            subModels.push({
+              id: mid,
+              memMiB,
+              running: d.subModelRunning.get(subKey) ?? 0,
+              pinned,
+              idleSince: d.subModelIdleSince.get(subKey) ?? d.idleSince,
+              ...(this.immediateUnloads.has(subKey) ? { immediateUnload: true } : {}),
+            });
+          }
+        }
+        residents.push({
+          key: r.key,
+          sharing: r.sharing,
+          memMiB: r.memMiB,
+          freeLanes: rFreeLanes,
+          running: rRunning,
+          devices: r.instance ? r.instance.devices : rInfo.devices,
+          pinned: this.pins.isEnginePinned(r.key),
+          idleSince: d.residentIdleSince.get(r.key) ?? d.idleSince,
+          ...(this.immediateUnloads.has(r.key) ? { immediateUnload: true } : {}),
+          ...(subModels !== undefined ? { subModels } : {}),
+          ...(swapIdleUnloadMs !== undefined ? { swapIdleUnloadMs } : {}),
+        });
+      }
+
+      const pinDescriptions = this.pins.describeOn(d.slot.id);
+      // Include static pinned router models on budgeted devices in diagnostics too.
+      if (d.slot.spec.sharing === "budget") {
+        for (const r of residents) {
+          for (const sm of r.subModels ?? []) {
+            if (this.isStaticPinnedSubModel(r.key, sm.id)) {
+              pinDescriptions.push(`${sm.id} (${sm.memMiB} MiB, static pin)`);
+            }
+          }
+        }
+      }
+
       devices[d.slot.id] = {
         id: d.slot.id,
         available: d.slot.available && !d.reloading,
         transitioning: d.slot.transitioning,
+        sharing: d.slot.spec.sharing,
+        ...(d.slot.spec.capacityMiB !== undefined ? { capacityMiB: d.slot.spec.capacityMiB } : {}),
+        residents,
+        ...(pinDescriptions.length ? { pinDescriptions } : {}),
         current: cur,
         currentGroup: d.currentGroup,
         freeLanes,
@@ -477,11 +812,11 @@ export class Scheduler {
         continue;
       }
       // Clear satisfied eager / prewarm markers
-      if (d.eager && d.eager.key === s.currentKey) d.eager = null;
-      if (d.prewarm && d.prewarm.key === s.currentKey) d.prewarm = null;
+      if (d.eager && s.residents.has(d.eager.key)) d.eager = null;
+      if (d.prewarm && s.residents.has(d.prewarm.key)) d.prewarm = null;
     }
 
-    // Iterate pure decideCluster until no immediate runs remain
+    // Iterate pure decideCluster until no immediate runs or rejects remain
     for (let iter = 0; iter < 50; iter++) {
       const now = this.now();
       const actions = decideCluster(this.buildView(), now, this.cfg.policy.scheduler);
@@ -495,8 +830,20 @@ export class Scheduler {
             if (task) this.grant(task);
           }
           ran = true;
-        } else if (a.do === "switch") {
+        } else if (a.do === "reject") {
+          const task = this.tasks.get(a.id);
+          if (task) {
+            this.finish(task, "failed", new RejectedError(503, a.reason, { code: "insufficient_vram", retryAfterMs: 5000 }));
+            ran = true;
+          }
+        } else if (a.do === "switch" || a.do === "start") {
           this.executeSwitch(a.key, a.devices, a.reason);
+        } else if (a.do === "stop") {
+          this.executeStop(a.key, a.devices, a.reason);
+        } else if (a.do === "load-model") {
+          this.executeLoadModel(a.key, a.modelId, a.devices, a.reason);
+        } else if (a.do === "unload-model") {
+          this.executeUnloadModel(a.key, a.modelId, a.devices, a.reason);
         } else if (a.do === "unload") {
           this.executeUnload(a.key, a.devices, a.reason);
         } else if (a.do === "wait") {
@@ -518,7 +865,7 @@ export class Scheduler {
     // block it rather than spinning silently. A no-home device stays empty and usable for other models.
     for (const d of this.devs.values()) {
       const hasConfiguredTarget = this.targetKey(d.slot.spec.home) !== null || this.targetKey(d.slot.spec.fallback) !== null;
-      if (d.slot.available && !d.slot.transitioning && d.slot.currentKey === null && hasConfiguredTarget && d.failedKeys.size > 0 && this.returnTarget(d) === null) {
+      if (d.slot.available && !d.slot.transitioning && d.slot.residents.size === 0 && hasConfiguredTarget && d.failedKeys.size > 0 && this.returnTarget(d) === null) {
         this.pool.block(d.slot, `no return target could start (${[...d.failedKeys].join(", ")})`);
         this.rejectWaitingOn(d.slot.id, new RejectedError(503, `${d.slot.id} is blocked: ${d.slot.blockedReason}`));
       }
@@ -527,7 +874,15 @@ export class Scheduler {
 
   private noteAction(a: Action) {
     const s =
-      a.do === "run" ? `run ${a.ids.length}` : a.do === "switch" ? `switch ${a.key}: ${a.reason}` : a.do === "unload" ? `unload ${a.key}: ${a.reason}` : `wait: ${a.reason}`;
+      a.do === "run"
+        ? `run ${a.ids.length}`
+        : a.do === "switch" || a.do === "start" || a.do === "stop" || a.do === "unload"
+          ? `${a.do} ${a.key}: ${a.reason}`
+          : a.do === "load-model" || a.do === "unload-model"
+            ? `${a.do} ${a.key}/${a.modelId}: ${a.reason}`
+            : a.do === "reject"
+              ? `reject ${a.id}: ${a.reason}`
+              : `wait: ${a.reason}`;
     for (const id of a.devices) {
       const d = this.devs.get(id)!;
       if (d.lastDecision === s) continue;
@@ -541,8 +896,9 @@ export class Scheduler {
       const d = this.devs.get(id)!;
       d.holdSince = null;
       if (d.prewarm?.key === key) d.prewarm = null;
-      this.clearTimer(`wait:${id}`);
+      this.clearWaitTimers(id);
     }
+    this.immediateUnloads.delete(key);
     void this.pool.switchTo(key, devices).then(
       () => {
         const now = this.now();
@@ -550,6 +906,11 @@ export class Scheduler {
           const d = this.devs.get(id)!;
           d.failedKeys.delete(key);
           d.idleSince = now;
+          d.residentIdleSince.set(key, now);
+          const r = d.slot.residents.get(key);
+          if (r) {
+            for (const mid of r.subModels.keys()) d.subModelIdleSince.set(`${key}\0${mid}`, now);
+          }
           d.switchOrdinal = d.started;
           d.currentGroup = null;
         }
@@ -571,25 +932,101 @@ export class Scheduler {
     );
   }
 
-  /** Idle unload: forget lastChat (so the empty device is not reloaded at once) and stop the engine. */
-  private executeUnload(key: string, devices: string[], reason: string) {
-    const first = this.devs.get(devices[0]!);
-    if (!first || first.slot.currentKey !== key || first.slot.transitioning) return;
+  private executeStop(key: string, devices: string[], reason: string) {
     for (const id of devices) {
       const d = this.devs.get(id)!;
-      d.holdSince = null;
-      d.lastChat = null;
+      if (d.lastChat?.key === key) d.lastChat = null;
       if (d.eager?.key === key) d.eager = null;
-      this.clearTimer(`wait:${id}`);
+      this.clearWaitTimers(id);
     }
-    this.log("scheduler.unload", { devices, key, reason });
-    void this.pool.stopDevice(first.slot.id, true).then(
+    this.immediateUnloads.delete(key);
+    this.log("scheduler.evict", { devices, key, reason });
+    void this.pool.stopKey(key, true).then(
       () => {
         const now = this.now();
         for (const id of devices) {
           const d = this.devs.get(id)!;
-          d.idleSince = now;
-          d.currentGroup = null;
+          d.residentIdleSince.delete(key);
+          if (d.slot.residents.size === 0) d.idleSince = now;
+        }
+        this.pump();
+      },
+      (e: unknown) => {
+        this.log("scheduler.evict_failed", { devices, key, error: String(e) });
+        this.pump();
+      },
+    );
+  }
+
+  private executeLoadModel(key: string, modelId: string, devices: string[], reason: string) {
+    const entry = this.cfg.enabled[modelId] as EnabledLlamaRouterModel | undefined;
+    const memMiB = entry?.adapter === "llama-router-model" ? (entry.memMiB ?? 0) : 0;
+    for (const id of devices) this.clearWaitTimers(id);
+    this.immediateUnloads.delete(`${key}\0${modelId}`);
+    void this.pool.loadSubModel(key, modelId, memMiB).then(
+      () => {
+        const now = this.now();
+        for (const id of devices) {
+          this.devs.get(id)!.subModelIdleSince.set(`${key}\0${modelId}`, now);
+        }
+        this.pump();
+      },
+      (e: unknown) => {
+        const err = e instanceof DeviceError ? e : new DeviceError("start", String(e));
+        this.log("scheduler.load_model_failed", { devices, key, model: modelId, reason, kind: err.kind, error: err.message });
+        if (err.kind === "start") {
+          for (const t of [...this.tasks.values()]) {
+            if (t.spec.key === key && t.spec.modelId === modelId && (t.state === "ready" || t.state === "blocked")) {
+              this.finish(t, "failed", new RejectedError(503, `${modelId} failed to load: ${err.message}`, 10_000));
+            }
+          }
+        }
+        this.pump();
+      },
+    );
+  }
+
+  private executeUnloadModel(key: string, modelId: string, devices: string[], reason: string) {
+    for (const id of devices) this.clearWaitTimers(id);
+    this.immediateUnloads.delete(`${key}\0${modelId}`);
+    this.log("scheduler.unload_model", { devices, key, model: modelId, reason });
+    void this.pool.unloadSubModel(key, modelId).then(
+      () => {
+        for (const id of devices) {
+          this.devs.get(id)!.subModelIdleSince.delete(`${key}\0${modelId}`);
+        }
+        this.pump();
+      },
+      (e: unknown) => {
+        this.log("scheduler.unload_model_failed", { devices, key, model: modelId, error: String(e) });
+        this.pump();
+      },
+    );
+  }
+
+  /** Idle or pin-released unload: forget lastChat (so the empty device is not reloaded at once) and stop `key`. */
+  private executeUnload(key: string, devices: string[], reason: string) {
+    const first = this.devs.get(devices[0]!);
+    if (!first || !first.slot.residents.has(key) || first.slot.transitioning) return;
+    this.immediateUnloads.delete(key);
+    for (const id of devices) {
+      const d = this.devs.get(id)!;
+      d.holdSince = null;
+      if (d.lastChat?.key === key) d.lastChat = null;
+      if (d.eager?.key === key) d.eager = null;
+      this.clearWaitTimers(id);
+    }
+    this.log("scheduler.unload", { devices, key, reason });
+    void this.pool.stopKey(key, true).then(
+      () => {
+        const now = this.now();
+        for (const id of devices) {
+          const d = this.devs.get(id)!;
+          d.residentIdleSince.delete(key);
+          if (d.slot.residents.size === 0) {
+            d.idleSince = now;
+            d.currentGroup = null;
+          }
         }
         this.pump();
       },
@@ -612,8 +1049,9 @@ export class Scheduler {
     const d = this.devs.get(deviceId);
     if (!d) throw new RejectedError(404, `unknown device "${deviceId}"`);
     d.slot.drained = true;
+    this.pins.releaseDevice(deviceId, "drain");
     this.clearTimer(`recheck:${deviceId}`);
-    this.clearTimer(`wait:${deviceId}`);
+    this.clearWaitTimers(deviceId);
     this.rejectWaitingOn(deviceId, new RejectedError(503, `${deviceId} is drained by the owner`));
     const deadline = this.now() + this.cfg.policy.timeouts.drainTimeoutMs;
     while ((d.running.size > 0 || d.slot.transitioning) && this.now() < deadline) await sleep(50);
@@ -638,12 +1076,13 @@ export class Scheduler {
    */
   async applyConfig(next: ResolvedConfig, beforePump?: () => void): Promise<{ restarted: string[] }> {
     const isStale = (key: string | null) => key !== null && launchFingerprint(this.cfg, key) !== launchFingerprint(next, key);
+    const hasStale = (d: DeviceRuntime) => [...d.slot.residents.keys()].some((k) => isStale(k));
     const stale = new Set<string>();
     const paused = new Set<DeviceRuntime>();
     try {
       for (;;) {
         const batch = [...this.devs.values()].filter(
-          (d) => !paused.has(d) && (isStale(d.slot.currentKey) || d.slot.transitioning),
+          (d) => !paused.has(d) && (hasStale(d) || d.slot.transitioning),
         );
         if (!batch.length) break;
         for (const d of batch) {
@@ -659,22 +1098,19 @@ export class Scheduler {
             while (d.slot.transitioning) await sleep(50);
           }),
         );
-        const stoppedInsts = new Set<Instance>();
+        const stoppedKeys = new Set<string>();
         const toStop: { dev: DeviceRuntime; key: string }[] = [];
         for (const d of paused) {
-          const key = d.slot.currentKey;
-          if (!isStale(key)) continue;
-          const inst = d.slot.instance;
-          if (inst) {
-            if (stoppedInsts.has(inst)) continue;
-            stoppedInsts.add(inst);
+          for (const key of d.slot.residents.keys()) {
+            if (!isStale(key) || stoppedKeys.has(key)) continue;
+            stoppedKeys.add(key);
+            toStop.push({ dev: d, key });
           }
-          toStop.push({ dev: d, key: key! });
         }
         await Promise.all(
           toStop.map(async ({ dev, key }) => {
             stale.add(key);
-            await this.pool.stopDevice(dev.slot.id, true);
+            await this.pool.stopKey(key, true);
             this.log("scheduler.reload_stopped", { device: dev.slot.id, key });
           }),
         );
@@ -683,6 +1119,7 @@ export class Scheduler {
       this.cfg = next;
       this.pool.applyConfig(next);
       this.exclusivity.setPolicy(next.policy.exclusivity);
+      this.pins.setPolicy(next.policy.pins);
       beforePump?.();
 
       const resolves = (key: string) => {
@@ -692,6 +1129,28 @@ export class Scheduler {
           return null;
         }
       };
+
+      // Update surviving residents' declared memMiB after online calibration, and prune vanished pins.
+      for (const d of this.devs.values()) {
+        for (const r of d.slot.residents.values()) {
+          const info = resolves(r.key);
+          const claim = info?.claims.find((c) => c.device === d.slot.id);
+          if (claim && claim.memMiB !== undefined) r.memMiB = claim.memMiB;
+          for (const mid of [...r.subModels.keys()]) {
+            const m = next.enabled[mid];
+            if (m?.adapter === "llama-router-model" && m.memMiB !== undefined) {
+              r.subModels.set(mid, m.memMiB);
+            }
+          }
+        }
+      }
+      this.pins.prune((p) => {
+        const e = next.enabled[p.entryId];
+        if (!e) return false;
+        const r = resolves(p.key);
+        return !!r && r.devices.join() === p.devices.join();
+      });
+
       for (const d of this.devs.values()) {
         const lc = d.lastChat ? resolves(d.lastChat.key) : null;
         if (d.lastChat && (!lc || !lc.devices.includes(d.slot.id))) d.lastChat = null;
@@ -703,7 +1162,7 @@ export class Scheduler {
         const pw = d.prewarm ? resolves(d.prewarm.key) : null;
         if (d.prewarm) {
           if (!pw || !pw.devices.includes(d.slot.id)) d.prewarm = null;
-          else d.prewarm = { ...d.prewarm, devices: pw.devices };
+          else d.prewarm = { ...d.prewarm, devices: pw.devices, claims: pw.claims };
         }
         d.failedKeys.clear();
         if (d.slot.state === "blocked" && !d.slot.drained && d.slot.blockedReason?.startsWith("no return target")) {
@@ -720,6 +1179,8 @@ export class Scheduler {
         const r = resolves(t.spec.key);
         if (!r || r.devices.join() !== t.devices.join() || !r.lanes.includes(t.lane)) {
           this.finish(t, "failed", new RejectedError(503, `${t.spec.key} was removed or moved by a configuration reload; retry`, 1000));
+        } else {
+          t.claims = r.claims;
         }
       }
     } finally {
@@ -731,6 +1192,7 @@ export class Scheduler {
 
   async shutdown(): Promise<void> {
     this.closed = true;
+    this.pins.shutdown();
     for (const t of this.timers.values()) clearTimeout(t);
     this.timers.clear();
     await Promise.all(
@@ -744,6 +1206,7 @@ export class Scheduler {
     const now = this.now();
     return {
       exclusivity: this.exclusivity.status(),
+      pins: this.pins.list(),
       devices: [...this.devs.values()].map((d) => {
         const queue = { chat: 0, interactive: 0, batch: 0 };
         for (const t of this.tasks.values()) {
@@ -752,12 +1215,30 @@ export class Scheduler {
         return {
           device: d.slot.id,
           kind: d.slot.spec.kind,
+          sharing: d.slot.spec.sharing,
+          ...(d.slot.spec.capacityMiB !== undefined ? { capacityMiB: d.slot.spec.capacityMiB } : {}),
+          usedBudgetMiB: d.slot.usedBudgetMiB,
           state: d.slot.state,
           drained: d.slot.drained,
           foreign: d.slot.foreign,
           blockedReason: d.slot.blockedReason,
           degraded: d.slot.degraded,
           current: d.slot.currentKey,
+          residents: [...d.slot.residents.values()].map((r) => ({
+            key: r.key,
+            sharing: r.sharing,
+            memMiB: r.memMiB,
+            pinned: this.pins.isEnginePinned(r.key),
+            ...(r.subModels.size
+              ? {
+                  subModels: [...r.subModels.entries()].map(([id, memMiB]) => ({
+                    id,
+                    memMiB,
+                    pinned: this.isStaticPinnedSubModel(r.key, id) || this.pins.isSubModelPinned(r.key, id),
+                  })),
+                }
+              : {}),
+          })),
           currentGroup: d.currentGroup,
           transitioning: d.slot.transitioning,
           running: [...d.running.values()].map((id) => {

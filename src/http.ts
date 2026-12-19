@@ -8,6 +8,7 @@ import { apiIndex, openApiSpec } from "./discovery.ts";
 import { openAiError, type Gateway } from "./gateway.ts";
 import type { Images } from "./images.ts";
 import type { Log } from "./log.ts";
+import type { PinReleaseMode } from "./scheduler/index.ts";
 import { RejectedError, type Scheduler } from "./scheduler/index.ts";
 import { TaskError, type Tasks } from "./tasks.ts";
 import { proxyUpstream } from "./upstream.ts";
@@ -43,7 +44,13 @@ export function guard(
   if (req.method !== "GET" && req.method !== "HEAD" && !path.startsWith("/upstream/")) {
     const ct = (req.headers["content-type"] ?? "").split(";")[0]!.trim().toLowerCase();
     const multipartOk = ct === "multipart/form-data" && path === "/v1/audio/transcriptions";
-    const emptyBodyOk = !ct && (path.startsWith("/admin/") || path === "/api/client/release" || /^\/api\/tasks\/[^/]+\/(cancel|ack)$/.test(path) || path === "/api/tasks/cancel");
+    const emptyBodyOk =
+      !ct &&
+      (path.startsWith("/admin/") ||
+        path === "/api/client/release" ||
+        /^\/api\/tasks\/[^/]+\/(cancel|ack)$/.test(path) ||
+        path === "/api/tasks/cancel" ||
+        /^\/api\/pins\/[^/]+(\/renew)?$/.test(path));
     if (ct !== "application/json" && ct !== "application/octet-stream" && !multipartOk && !emptyBodyOk) {
       return [415, "the body must be application/json or application/octet-stream"];
     }
@@ -202,6 +209,17 @@ async function handle(d: HttpDeps, hosts: Set<string>, req: IncomingMessage, res
       const who = typeof explicit === "string" && explicit ? explicit : client;
       return json(200, d.scheduler.releaseClient(who, false));
     }
+    case "GET /api/pins":
+      return json(200, { pins: d.scheduler.listPins() });
+    case "POST /api/pins": {
+      const body = await readJson(req);
+      const model = typeof body.model === "string" ? body.model : "";
+      if (!model) throw new RejectedError(400, '"model" is required');
+      const ttlMs = body.ttlMs === undefined ? undefined : Number(body.ttlMs);
+      const onRelease = body.onRelease === undefined ? undefined : (String(body.onRelease) as PinReleaseMode);
+      const pin = await d.scheduler.createPin({ model, client, ttlMs, onRelease });
+      return json(201, pin);
+    }
     case "POST /api/tasks": {
       const explicit = req.headers["x-client-id"];
       if (typeof explicit !== "string" || !/^[\w.@:-]{1,64}$/.test(explicit)) {
@@ -240,6 +258,26 @@ async function handle(d: HttpDeps, hosts: Set<string>, req: IncomingMessage, res
     default: {
       const blob = /^\/api\/blobs\/([^/]+)$/.exec(url.pathname);
       if (blob) return blobRoute(d, req, res, blob[1]!);
+      const pin = /^\/api\/pins\/([0-9a-f-]{36})(\/renew|\/hold)?$/.exec(url.pathname);
+      if (pin) {
+        const [, id, sub] = pin as unknown as [string, string, string | undefined];
+        if (req.method === "DELETE" && !sub) {
+          const body = await readJson(req);
+          const rawMode = url.searchParams.get("unload") ?? (typeof body.onRelease === "string" ? body.onRelease : undefined);
+          if (rawMode !== undefined && rawMode !== "idle" && rawMode !== "immediate") {
+            throw new RejectedError(400, `unload/onRelease must be "idle" or "immediate", got "${rawMode}"`);
+          }
+          return json(200, d.scheduler.releasePin(id!, client, rawMode as PinReleaseMode | undefined));
+        }
+        if (req.method === "POST" && sub === "/renew") {
+          const body = await readJson(req);
+          const ttlMs = body.ttlMs === undefined ? undefined : Number(body.ttlMs);
+          return json(200, d.scheduler.renewPin(id!, client, ttlMs));
+        }
+        if (req.method === "GET" && sub === "/hold") {
+          return holdPinRoute(d, req, res, id!, client);
+        }
+      }
       const task = /^\/api\/tasks\/([0-9a-f-]{36})(\/wait|\/cancel|\/ack)?$/.exec(url.pathname);
       if (task) {
         const [, id, sub] = task as unknown as [string, string, string | undefined];
@@ -254,6 +292,37 @@ async function handle(d: HttpDeps, hosts: Set<string>, req: IncomingMessage, res
       return json(404, openAiError(404, `no route ${route}`));
     }
   }
+}
+
+function holdPinRoute(d: HttpDeps, req: IncomingMessage, res: ServerResponse, id: string, client: string) {
+  let hb: NodeJS.Timeout | undefined;
+  let closed = false;
+  const { pin, detach } = d.scheduler.attachPinHold(id, client, () => {
+    closed = true;
+    if (hb) clearInterval(hb);
+    if (!res.writableEnded) {
+      res.write("event: released\ndata: {}\n\n");
+      res.end();
+    }
+  });
+  res.writeHead(200, {
+    "Content-Type": "text/event-stream",
+    "Cache-Control": "no-cache",
+    Connection: "keep-alive",
+  });
+  res.write(`event: pinned\ndata: ${JSON.stringify(pin)}\n\n`);
+  hb = setInterval(() => {
+    if (!res.writableEnded) res.write(": keepalive\n\n");
+  }, 30_000);
+  hb.unref();
+  const onDisconnect = () => {
+    if (closed) return;
+    closed = true;
+    if (hb) clearInterval(hb);
+    detach(true);
+  };
+  req.on("close", onDisconnect);
+  res.on("close", onDisconnect);
 }
 
 async function blobRoute(d: HttpDeps, req: IncomingMessage, res: ServerResponse, sha: string) {
@@ -301,17 +370,26 @@ export function registryView(cfg: ResolvedConfig, unavailable: Map<string, strin
 
   return {
     schemaVersion: 2,
-    devices: Object.values(cfg.devices).map((d) => ({ id: d.id, kind: d.kind, home: d.home ?? null })),
+    devices: Object.values(cfg.devices).map((d) => ({
+      id: d.id,
+      kind: d.kind,
+      sharing: d.sharing,
+      ...(d.capacityMiB !== undefined ? { capacityMiB: d.capacityMiB } : {}),
+      home: d.home ?? null,
+    })),
     runtimes: Object.values(cfg.runtimes).map((rt) => ({
       id: rt.id,
       adapter: rt.adapter,
       devices: rt.devices,
+      deviceClaims: rt.deviceClaims,
+      ...(rt.adapter === "llama-router" ? { swapIdleUnloadMs: rt.swapIdleUnloadMs } : {}),
       unavailable: why(`runtime:${rt.id}`),
     })),
     profiles: llamas.map((e) => ({
       id: e.id,
       name: e.name,
       devices: e.devices,
+      deviceClaims: e.deviceClaims,
       context: advertisedContext(e),
       slots: e.slots.count,
       persist: e.slots.persist !== "none",
@@ -324,6 +402,7 @@ export function registryView(cfg: ResolvedConfig, unavailable: Map<string, strin
       runtime: m.runtime,
       devices: cfg.runtimes[m.runtime]?.devices ?? [],
       residency: m.residency,
+      ...(m.memMiB !== undefined ? { memMiB: m.memMiB } : {}),
       chat: m.capabilities.chat,
       embeddings: m.capabilities.embeddings === true,
       context: m.ctxSize,
@@ -346,6 +425,7 @@ export function registryView(cfg: ResolvedConfig, unavailable: Map<string, strin
     cli: cliEntries.map((c) => ({
       id: c.id,
       devices: c.devices,
+      deviceClaims: c.deviceClaims,
       inputs: c.inputs,
       outputs: c.outputs,
       unavailable: why(c.id),
@@ -353,6 +433,7 @@ export function registryView(cfg: ResolvedConfig, unavailable: Map<string, strin
     http: httpEntries.map((h) => ({
       id: h.id,
       devices: h.devices,
+      deviceClaims: h.deviceClaims,
       protocols: h.protocols,
       unavailable: why(h.id),
     })),
