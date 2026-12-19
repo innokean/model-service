@@ -1,5 +1,5 @@
 import { spawn } from "node:child_process";
-import { closeSync, openSync, readFileSync } from "node:fs";
+import { closeSync, fstatSync, openSync, readFileSync, readSync } from "node:fs";
 import { createServer } from "node:net";
 
 /**
@@ -137,10 +137,21 @@ export function backoffDelay(attempt: number, schedule: readonly number[] = [25,
   return schedule[Math.min(attempt, schedule.length - 1)] ?? 200;
 }
 
+const LOG_TAIL_MAX_BYTES = 64 * 1024;
+
 export function logTail(file: string, lines = 15): string {
+  let fd: number | null = null;
   try {
-    return readFileSync(file, "utf8").split("\n").slice(-lines).join("\n");
+    fd = openSync(file, "r");
+    const size = fstatSync(fd).size;
+    const len = Math.min(size, LOG_TAIL_MAX_BYTES);
+    if (len <= 0) return "";
+    const buf = Buffer.allocUnsafe(len);
+    const read = readSync(fd, buf, 0, len, size - len);
+    return buf.subarray(0, read).toString("utf8").split("\n").slice(-lines).join("\n");
   } catch {
     return "";
+  } finally {
+    if (fd !== null) try { closeSync(fd); } catch {}
   }
 }

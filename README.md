@@ -123,11 +123,11 @@ systemctl --user start model-service
 
 Explore the live server at any time without reading source code:
 
-- `GET /` or `GET /api`: compact JSON index of routes, capabilities, enabled models/recipes, and `X-Client-Id` exclusivity metadata.
+- `GET /` or `GET /api`: compact JSON index of routes, capabilities, enabled models/recipes (including chat `roles`), and `X-Client-Id` exclusivity metadata.
 - `GET /openapi.json`: OpenAPI 3.1 schema populated with the active config's models and recipes.
 - `GET /api/registry` and `GET /api/status`: detailed device/runtime/recipe metadata and live scheduler state.
 - OpenAI-compatible endpoints: `GET /v1/models`, `POST /v1/chat/completions`, `POST /v1/embeddings`, `POST /v1/images/generations`, `POST /v1/audio/transcriptions`, `POST /v1/audio/speech`. Chat and embeddings calls take a priority class via `X-Priority` or a `model` suffix (`<id>:chat|interactive|batch`); `:interactive` consults another model without changing the model the GPU returns to when idle. Chat, image, and sd task requests accept a `lora` list naming adapters from the model's `loras` record in `GET /v1/models`.
-- Durable async tasks & blobs: `POST /api/tasks` (image generate/edit and CLI recipes; requires `X-Client-Id`), `GET /api/tasks/{id}/wait`, `PUT`/`GET /api/blobs/{sha256}`, plus scheduled `/upstream/<name>/*` passthrough.
+- Durable async tasks, blobs, and residency pins: `POST /api/tasks` (image generate/edit and CLI recipes; requires `X-Client-Id`), `GET /api/tasks/{id}/wait`, `PUT`/`GET /api/blobs/{sha256}`, `/api/pins` (TTL/SSE-held residency pins), plus scheduled `/upstream/<name>/*` passthrough.
 
 ### Agent harnesses (OpenCode, Hermes, etc.)
 

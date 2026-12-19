@@ -166,26 +166,32 @@ export class Images {
     }
 
     const rt = this.cfg.runtimes[parsed.entry.runtime] as SdRuntimeSpec;
-    const submitted = await this.tasks.submit(client, {
-      kind: "sd",
-      idempotencyKey,
-      recipe: parsed.entry.id,
-      prompt: parsed.prompt,
-      width: parsed.width,
-      height: parsed.height,
-      n: parsed.n,
-      ...(parsed.seed !== undefined ? { seed: parsed.seed } : {}),
-      ...(parsed.lora ? { lora: parsed.lora } : {}),
-      priority: "interactive",
-      label: `openai image ${parsed.publicId}`,
-    });
+    const submitted = await this.tasks.submit(
+      client,
+      {
+        kind: "sd",
+        idempotencyKey,
+        recipe: parsed.entry.id,
+        prompt: parsed.prompt,
+        width: parsed.width,
+        height: parsed.height,
+        n: parsed.n,
+        ...(parsed.seed !== undefined ? { seed: parsed.seed } : {}),
+        ...(parsed.lora ? { lora: parsed.lora } : {}),
+        priority: "interactive",
+        label: `openai image ${parsed.publicId}`,
+      },
+      { allowRetryCancelled: true },
+    );
 
     const taskId = String(submitted.task.id);
+    const ownsTask = submitted.status === 202;
     let closed = false;
     const onClose = () => {
       if (!res.writableEnded) {
         closed = true;
-        this.tasks.cancel(taskId);
+        // Only cancel if this request created the task; an attached replay must not cancel another caller.
+        if (ownsTask) this.tasks.cancel(taskId);
       }
     };
     res.on("close", onClose);

@@ -567,4 +567,42 @@ describe("v2 config loader", () => {
       /policy\.pins\.defaultTtlMs.*cannot exceed/,
     );
   });
+
+  it("rejects prototype keys such as constructor in validateLoraSelection", () => {
+    const tmp = mkdtempSync(join(tmpdir(), "ms-lora-proto-"));
+    try {
+      const recipesDir = join(tmp, "recipes");
+      mkdirSync(join(recipesDir, "t"), { recursive: true });
+      writeFileSync(
+        join(recipesDir, "t/chat.json"),
+        JSON.stringify({
+          adapter: "llama",
+          name: "chat",
+          context: 4096,
+          files: { model: join(tmp, "m.gguf") },
+          loras: { style: { file: join(tmp, "style.gguf"), strength: 0.7 } },
+        }),
+      );
+      const cfg = parseHostConfig(
+        {
+          schemaVersion: 2,
+          dataRoot: join(tmp, "data"),
+          modelsDir: join(tmp, "models"),
+          recipeDirs: [recipesDir],
+          binaries: { llama: "/bin/true" },
+          devices: { gpu0: { kind: "gpu", uuid: "GPU-0" } },
+          enable: { qwen: { recipe: "t/chat", devices: ["gpu0"], slots: { count: 1 } } },
+          endpoints: { openai: { chat: { qwen: "qwen" } } },
+        },
+        join(tmp, "host.json"),
+        { rootDir: tmp },
+      );
+      assert.throws(
+        () => validateLoraSelection(cfg.enabled.qwen as any, [{ id: "constructor", strength: 1 }], new Map()),
+        /unknown adapter "constructor"/,
+      );
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
 });

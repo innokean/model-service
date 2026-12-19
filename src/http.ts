@@ -1,11 +1,12 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { hostname, networkInterfaces } from "node:os";
 import type { Audio } from "./audio.ts";
-import { SHA, type Blobs } from "./blobs.ts";
+import { BlobError, SHA, type Blobs } from "./blobs.ts";
 import { advertisedContext, loraView } from "./config/loader.ts";
 import type { EnabledCli, EnabledHttp, EnabledLlama, EnabledLlamaRouterModel, EnabledSdRecipe, ResolvedConfig } from "./config/types.ts";
 import { apiIndex, openApiSpec } from "./discovery.ts";
 import { openAiError, type Gateway } from "./gateway.ts";
+import { readBody } from "./http-util.ts";
 import type { Images } from "./images.ts";
 import type { Log } from "./log.ts";
 import type { PinReleaseMode } from "./scheduler/index.ts";
@@ -74,14 +75,8 @@ export function clientIdOf(req: Pick<IncomingMessage, "headers">): string {
 }
 
 async function readJson(req: IncomingMessage, limit = 64 * 1024 * 1024): Promise<Record<string, unknown>> {
-  const chunks: Buffer[] = [];
-  let n = 0;
-  for await (const c of req) {
-    n += (c as Buffer).length;
-    if (n > limit) throw new RejectedError(413, `body larger than ${limit} bytes`);
-    chunks.push(c as Buffer);
-  }
-  const text = Buffer.concat(chunks).toString("utf8");
+  const buf = await readBody(req, limit);
+  const text = buf.toString("utf8");
   if (!text) return {};
   try {
     const v = JSON.parse(text);
@@ -116,7 +111,7 @@ export function createHttpServer(d: HttpDeps): Server {
       const r =
         e instanceof RejectedError
           ? e
-          : e instanceof TaskError
+          : e instanceof TaskError || e instanceof BlobError
             ? new RejectedError(e.status, e.message)
             : new RejectedError(500, (e as Error).message);
       if (r.status === 500) d.log("http.error", { url: req.url, error: String(e) });
@@ -328,35 +323,41 @@ function holdPinRoute(d: HttpDeps, req: IncomingMessage, res: ServerResponse, id
 async function blobRoute(d: HttpDeps, req: IncomingMessage, res: ServerResponse, sha: string) {
   if (!SHA.test(sha)) throw new RejectedError(400, "a blob is named by its lowercase hex sha256");
   if (req.method === "HEAD" || req.method === "GET") {
-    if (!d.blobs.touch(sha)) {
+    const size = d.blobs.size(sha);
+    if (size === null) {
       res.writeHead(404);
       return res.end();
     }
-    const bytes = d.blobs.read(sha);
+    d.blobs.touch(sha);
     res.writeHead(200, {
       "Content-Type": "application/octet-stream",
-      "Content-Length": bytes.length,
+      "Content-Length": size,
       "Cache-Control": "public, max-age=31536000, immutable",
     });
-    return res.end(req.method === "GET" ? bytes : undefined);
+    if (req.method === "HEAD") return res.end();
+    const stream = d.blobs.stream(sha);
+    const onClose = () => stream.destroy();
+    res.on("close", onClose);
+    try {
+      await new Promise<void>((resolve, reject) => {
+        stream.on("error", reject);
+        res.on("finish", resolve);
+        res.on("close", resolve);
+        stream.pipe(res);
+      });
+    } finally {
+      res.off("close", onClose);
+    }
+    return;
   }
   if (req.method !== "PUT") throw new RejectedError(405, `${req.method} is not supported on blobs`);
-  const limit = d.cfg.policy.limits.blobMaxBytes;
-  const chunks: Buffer[] = [];
-  let n = 0;
-  for await (const c of req) {
-    n += (c as Buffer).length;
-    if (n > limit) throw new RejectedError(413, `blob larger than ${limit} bytes`);
-    chunks.push(c as Buffer);
-  }
-  const bytes = Buffer.concat(chunks);
-  try {
-    d.blobs.put(bytes, sha);
-  } catch (e) {
-    throw new RejectedError(400, (e as Error).message);
-  }
+  const { bytes } = await d.blobs.putStream(req, {
+    expected: sha,
+    limit: d.cfg.policy.limits.blobMaxBytes,
+    diskFloorMiB: d.cfg.policy.limits.diskFloorMiB,
+  });
   res.writeHead(201, { "Content-Type": "application/json" });
-  res.end(JSON.stringify({ sha, bytes: bytes.length }));
+  res.end(JSON.stringify({ sha, bytes }));
 }
 
 export function registryView(cfg: ResolvedConfig, unavailable: Map<string, string>) {

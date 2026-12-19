@@ -14,7 +14,7 @@ import type { Log } from "../log.ts";
 export type DeviceState = "empty" | "starting" | "ready" | "stopping" | "blocked";
 
 export class DeviceError extends Error {
-  readonly kind: "foreign" | "blocked" | "start" | "degraded";
+  readonly kind: "foreign" | "blocked" | "start" | "degraded" | "busy";
   constructor(kind: DeviceError["kind"], message: string) {
     super(message);
     this.kind = kind;
@@ -134,7 +134,10 @@ export class DevicePool {
   private readonly log: Log;
   private readonly stoppingInsts = new WeakSet<Instance>();
   private readonly stoppingPromises = new WeakMap<Instance, Promise<Record<string, number>>>();
+  /** Crash-loop threshold: unexpected exit within this window of becoming ready counts as a start failure. */
+  static readonly EARLY_EXIT_MS = 30_000;
   onChange: (devices: string[]) => void = () => {};
+  onEarlyExit: (key: string, devices: string[]) => void = () => {};
 
   constructor(cfg: ResolvedConfig, engines: EngineManager, log: Log) {
     this.cfg = cfg;
@@ -193,7 +196,7 @@ export class DevicePool {
     const targets = deviceIds.map((id) => {
       const s = this.slots.get(id);
       if (!s) throw new DeviceError("start", `unknown device "${id}"`);
-      if (s.transitioning) throw new Error(`${id}: switch already in progress`);
+      if (s.transitioning) throw new DeviceError("busy", `${id}: switch already in progress`);
       if (s.state === "blocked") throw new DeviceError("blocked", s.blockedReason ?? "blocked");
       if (s.degraded) throw new DeviceError("degraded", s.degraded.reason);
       return s;
@@ -233,7 +236,7 @@ export class DevicePool {
 
     const lockedSlots = [...lockedIds].map((id) => this.slots.get(id)!);
     for (const s of lockedSlots) {
-      if (s.transitioning) throw new Error(`${s.id}: switch already in progress`);
+      if (s.transitioning) throw new DeviceError("busy", `${s.id}: switch already in progress`);
     }
     for (const s of lockedSlots) s.transitioning = true;
 
@@ -281,6 +284,9 @@ export class DevicePool {
       });
 
       // 3. One-shot CLI reservation: devices are verified and ready to host the CLI run.
+      if (targets.some((s) => s.drained || s.state === "blocked")) {
+        throw new DeviceError("blocked", "device was drained or blocked during transition");
+      }
       if (key.startsWith("cli:")) {
         for (const s of targets) {
           const claim = claimByDev.get(s.id) ?? { device: s.id, sharing: "exclusive" as const };
@@ -305,6 +311,9 @@ export class DevicePool {
       try {
         inst = await timed("startMs", () => this.engines.start(key));
       } catch (e) {
+        if (targets.some((s) => s.drained || s.state === "blocked")) {
+          throw new DeviceError("blocked", "device was drained or blocked during startup");
+        }
         this.log("engine.start_failed", { devices: deviceIds, key, attempt: 1, error: (e as Error).message });
         for (const s of targets) {
           const req = needOn(s);
@@ -312,6 +321,14 @@ export class DevicePool {
           else await this.checkRoom(s, req.needMiB);
         }
         inst = await timed("startMs", () => this.engines.start(key));
+      }
+
+      // Abort adoption if any target device was drained or blocked while start() was in flight.
+      if (targets.some((s) => s.drained || s.state === "blocked")) {
+        this.stoppingInsts.add(inst);
+        await this.engines.stop(inst).catch(() => {});
+        for (const s of targets) await this.verifyFreed(s, inst).catch(() => {});
+        throw new DeviceError("blocked", "device was drained or blocked during startup");
       }
 
       this.adopt(inst, key, targets, claimByDev, initSubs);
@@ -326,7 +343,19 @@ export class DevicePool {
           const before = beforeUsed.get(s.id);
           if (after && before !== undefined) measuredDeltaMiB = Math.max(0, after.usedMiB - before);
         }
-        s.record(this.log, prevKeys.get(s.id) ?? null, key, t0, true, detail, phases, measuredDeltaMiB);
+        if (s.residents.get(key)?.instance === inst) {
+          s.record(this.log, prevKeys.get(s.id) ?? null, key, t0, true, detail, phases, measuredDeltaMiB);
+        }
+      }
+
+      // Re-check ownership after restore/measurement: a drain during restore must stop the new
+      // instance, and an early crash during restore must fail the switch so failedKeys stays set.
+      if (targets.some((s) => s.drained || s.state === "blocked")) {
+        await this.stopInstanceInternal(inst, false).catch(() => {});
+        throw new DeviceError("blocked", "device was drained or blocked during startup");
+      }
+      if (!targets.every((s) => s.residents.get(key)?.instance === inst)) {
+        throw new DeviceError("start", `${key} exited during startup/restore`);
       }
     } catch (e) {
       for (const s of targets) {
@@ -358,6 +387,7 @@ export class DevicePool {
     claimByDev: Map<string, DeviceClaim>,
     initSubs: Map<string, number>,
   ) {
+    const adoptedAt = Date.now();
     for (const s of targets) {
       const claim = claimByDev.get(s.id) ?? { device: s.id, sharing: "exclusive" as const };
       s.residents.set(key, {
@@ -373,13 +403,18 @@ export class DevicePool {
       if (this.stoppingInsts.has(inst)) return;
       const owned = targets.filter((s) => s.residents.get(key)?.instance === inst);
       if (!owned.length) return;
-      this.log("engine.exited", { devices: owned.map((s) => s.id), key, reason });
+      const uptimeMs = Date.now() - adoptedAt;
+      this.log("engine.exited", { devices: owned.map((s) => s.id), key, reason, uptimeMs });
       for (const s of owned) {
         s.residents.delete(key);
         if (s.state !== "blocked") s.state = s.residents.size > 0 ? "ready" : "empty";
         s.record(this.log, key, null, Date.now(), false, `engine exited: ${reason}`);
       }
-      this.onChange(owned.map((s) => s.id));
+      const devIds = owned.map((s) => s.id);
+      if (uptimeMs < DevicePool.EARLY_EXIT_MS) {
+        this.onEarlyExit(key, devIds);
+      }
+      this.onChange(devIds);
     });
   }
 
@@ -469,7 +504,7 @@ export class DevicePool {
     const owned = [...this.slots.values()].filter((s) => s.residents.get(runtimeKey)?.instance);
     if (!owned.length) throw new DeviceError("start", `${runtimeKey} is not resident`);
     for (const s of owned) {
-      if (s.transitioning) throw new Error(`${s.id}: transition already in progress`);
+      if (s.transitioning) throw new DeviceError("busy", `${s.id}: transition already in progress`);
       if (s.state === "blocked") throw new DeviceError("blocked", s.blockedReason ?? "blocked");
       if (s.degraded) throw new DeviceError("degraded", s.degraded.reason);
     }
@@ -519,7 +554,7 @@ export class DevicePool {
     const owned = [...this.slots.values()].filter((s) => s.residents.get(runtimeKey)?.instance);
     if (!owned.length) return;
     for (const s of owned) {
-      if (s.transitioning) throw new Error(`${s.id}: transition already in progress`);
+      if (s.transitioning) throw new DeviceError("busy", `${s.id}: transition already in progress`);
     }
     const inst = owned[0]!.residents.get(runtimeKey)!.instance!;
     for (const s of owned) s.transitioning = true;
@@ -561,11 +596,18 @@ export class DevicePool {
       .filter((s) => s.residents.get(inst.key)?.instance === inst);
     if (!owned.length || owned.some((s) => s.transitioning)) return;
     this.log("engine.model_hung", { devices: owned.map((s) => s.id), model: modelId, reason });
+    let unloadErr: unknown;
+    for (const s of owned) s.transitioning = true;
     try {
       await this.engines.unloadModel(inst, modelId);
       for (const s of owned) s.residents.get(inst.key)?.subModels.delete(modelId);
     } catch (e) {
-      await this.recycle(inst, `${reason}; unloading ${modelId} failed: ${(e as Error).message}`);
+      unloadErr = e;
+    } finally {
+      for (const s of owned) s.transitioning = false;
+    }
+    if (unloadErr) {
+      await this.recycle(inst, `${reason}; unloading ${modelId} failed: ${(unloadErr as Error).message}`);
     }
   }
 
@@ -574,11 +616,15 @@ export class DevicePool {
     const schedule = this.cfg.policy.scheduler.pollBackoffMs;
     let attempt = 0;
     for (;;) {
-      const m = await this.memory(slot, [inst]);
+      const m = await this.probeMemoryUntil(slot, [inst], deadline);
+      if (!m) {
+        await sleep(backoffDelay(attempt++, schedule));
+        continue;
+      }
       const stoppedPids = m.pidsByKey ? (m.pidsByKey[inst.key] ?? []) : m.ownPids;
       const allEmpty = slot.residents.size === 0;
       if (stoppedPids.length === 0 && (!allEmpty || m.usedMiB <= slot.spec.reserveMiB)) return;
-      if (Date.now() > deadline) {
+      if (Date.now() >= deadline) {
         const what = `memory not freed after stopping ${inst.proc.name}: ${m.note ?? `${m.usedMiB} MiB used`}, engine pids ${stoppedPids.join(",") || "none"}`;
         if (stoppedPids.length > 0) {
           this.block(slot, what);
@@ -595,12 +641,16 @@ export class DevicePool {
     const schedule = this.cfg.policy.scheduler.pollBackoffMs;
     let attempt = 0;
     for (;;) {
-      const m = await this.memory(slot, null);
+      const m = await this.probeMemoryUntil(slot, null, deadline);
+      if (!m) {
+        await sleep(backoffDelay(attempt++, schedule));
+        continue;
+      }
       if (m.foreignPids.length === 0 && m.usedMiB <= slot.spec.reserveMiB) {
         slot.foreign = null;
         return m;
       }
-      if (m.foreignPids.length > 0 || Date.now() > deadline) {
+      if (m.foreignPids.length > 0 || Date.now() >= deadline) {
         slot.foreign = m.foreignPids;
         throw new DeviceError(
           "foreign",
@@ -619,7 +669,11 @@ export class DevicePool {
     let attempt = 0;
     for (;;) {
       const own = slot.instances();
-      const m = await this.memory(slot, own);
+      const m = await this.probeMemoryUntil(slot, own, deadline);
+      if (!m) {
+        await sleep(backoffDelay(attempt++, schedule));
+        continue;
+      }
       if (m.foreignPids.length > 0) {
         slot.foreign = m.foreignPids;
         throw new DeviceError(
@@ -637,7 +691,7 @@ export class DevicePool {
         slot.foreign = null;
         return m;
       }
-      if (Date.now() > deadline) {
+      if (Date.now() >= deadline) {
         throw new DeviceError(
           "start",
           m.freeMiB !== undefined
@@ -649,11 +703,14 @@ export class DevicePool {
     }
   }
 
-  private async memory(slot: DeviceSlot, own: Instance | Instance[] | null) {
+  private async probeMemoryUntil(slot: DeviceSlot, own: Instance | Instance[] | null, deadline: number) {
     try {
       return await this.engines.memory(slot.spec, own);
     } catch (e) {
-      return this.degrade(slot, `memory probe failed: ${(e as Error).message}`);
+      if (Date.now() >= deadline) {
+        this.degrade(slot, `memory probe failed: ${(e as Error).message}`);
+      }
+      return null;
     }
   }
 

@@ -22,6 +22,10 @@ class FakeEngines implements EngineManager {
   foreignOn = new Map<string, number[]>();
   failStarts = new Set<string>();
   startGate: ((key: string) => Promise<void>) | null = null;
+  stopGate: ((key: string) => Promise<void>) | null = null;
+  unloadGate: ((modelId: string) => Promise<void>) | null = null;
+  restoreHook: ((inst: Instance) => void) | null = null;
+  memoryFailures = new Map<string, number>();
   savedTokens = 512;
 
   cfg: ResolvedConfig;
@@ -72,6 +76,7 @@ class FakeEngines implements EngineManager {
 
   async stop(inst: Instance): Promise<void> {
     this.events.push(`stop:${inst.key}`);
+    if (this.stopGate) await this.stopGate(inst.key);
     this.running.delete(inst.key);
   }
 
@@ -86,6 +91,7 @@ class FakeEngines implements EngineManager {
   async restoreState(inst: Instance): Promise<number> {
     if (inst.kind !== "llama") return 0;
     this.events.push(`restore:${inst.key}`);
+    this.restoreHook?.(inst);
     return this.savedTokens;
   }
 
@@ -94,6 +100,7 @@ class FakeEngines implements EngineManager {
   }
 
   async unloadModel(inst: Instance, modelId: string): Promise<void> {
+    if (this.unloadGate) await this.unloadGate(modelId);
     this.events.push(`unload:${inst.key}:${modelId}`);
   }
 
@@ -104,6 +111,11 @@ class FakeEngines implements EngineManager {
   freeMiBOverride = new Map<string, number>();
 
   async memory(device: DeviceSpec, own: Instance | Instance[] | null): Promise<MemoryState> {
+    const left = this.memoryFailures.get(device.id) ?? 0;
+    if (left > 0) {
+      this.memoryFailures.set(device.id, left - 1);
+      throw new Error("transient nvidia-smi timeout");
+    }
     const foreign = this.foreignOn.get(device.id) ?? [];
     const ownList = Array.isArray(own) ? own : own ? [own] : [];
     const totalMiB = device.capacityMiB ? device.capacityMiB + device.reserveMiB : 32_000;
@@ -941,5 +953,446 @@ describe("Scheduler runtime (multi-device, exclusivity, CLI, prewarm, watchdogs)
     assert.equal(sched.listPins().length, 0, "reload pruned pin for removed entry");
 
     await sched.shutdown();
+  });
+
+  it("retries transient memory probe errors, guards early-exit crash loops, and locks recycleModel", async () => {
+    const cfg = makeConfig("single-client", (raw) => {
+      raw.devices.gpu0.freeMs = 200;
+      raw.devices.gpu0.freedMs = 200;
+      raw.devices.gpu0.home = "qwen3.8";
+      raw.devices.gpu1 = { kind: "gpu", uuid: "GPU-1", reserveMiB: 512, home: "aux", freedMs: 200, freeMs: 200 };
+      raw.runtimes.aux = { adapter: "llama-router", binary: "llama", devices: ["gpu1"] };
+      raw.enable.pe = { recipe: "pe/qwen-vl-8b", runtime: "aux", residency: "swap" };
+    });
+    const engines = new FakeEngines(cfg);
+    // Transient probe failure on gpu0 should retry until deadline instead of degrading immediately.
+    engines.memoryFailures.set("gpu0", 2);
+    const sched = new Scheduler(cfg, engines, noopLog);
+    sched.start();
+    await new Promise((r) => setTimeout(r, 80));
+
+    const devStatus = (id: string) => sched.status().devices.find((d) => d.device === id)!;
+    assert.equal(devStatus("gpu0").current, "llama:qwen3.8", "gpu0 recovered from transient memory probe errors");
+    assert.equal(devStatus("gpu0").degraded, null);
+
+    // Crash-loop guard: unexpected exit within EARLY_EXIT_MS records key as failed so home does not spin.
+    const startsBefore = engines.events.filter((e) => e === "start:llama:qwen3.8").length;
+    engines.running.get("llama:qwen3.8")!.crash("signal SIGSEGV");
+    await new Promise((r) => setTimeout(r, 60));
+    const startsAfter = engines.events.filter((e) => e === "start:llama:qwen3.8").length;
+    assert.equal(startsAfter, startsBefore, "early crash must not crash-loop restart the same home key");
+    assert.equal(devStatus("gpu0").state, "blocked");
+
+    // recycleModel sets transitioning=true while unloadModel runs.
+    let releaseUnload!: () => void;
+    let sawTransitioning = false;
+    engines.unloadGate = async () => {
+      sawTransitioning = devStatus("gpu1").transitioning;
+      await new Promise<void>((res) => (releaseUnload = res));
+    };
+    const lease = await sched.enqueue({ key: "runtime:aux", cls: "chat", lane: "swap", client: "c1" }).granted;
+    lease.release({ failed: true, hung: "stalled", model: "pe" });
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(sawTransitioning, true, "recycleModel must mark device slot transitioning while unloading");
+    assert.equal(devStatus("gpu1").transitioning, true);
+    releaseUnload();
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(devStatus("gpu1").transitioning, false);
+
+    // Pinning a swap model on an exclusive router is rejected until scheduler-managed exclusive swaps exist.
+    await assert.rejects(
+      sched.createPin({ model: "pe", client: "c1" }),
+      (e: unknown) => e instanceof RejectedError && e.status === 400,
+    );
+
+    await sched.shutdown();
+  });
+
+  it("rejects drain on in-flight start timeout, invalidates late start, and catches crash during restore", async () => {
+    const cfg = makeConfig("single-client", (raw) => {
+      raw.devices.gpu0.home = "qwen3.8";
+      raw.devices.gpu0.freeMs = 100;
+      raw.devices.gpu0.freedMs = 100;
+      raw.policy.timeouts = { drainTimeoutMs: 1000 };
+    });
+    const engines = new FakeEngines(cfg);
+    let releaseStart!: () => void;
+    engines.startGate = (key) =>
+      key === "llama:qwen3.8" ? new Promise<void>((res) => (releaseStart = res)) : Promise.resolve();
+
+    const sched = new Scheduler(cfg, engines, noopLog);
+    sched.start();
+    await new Promise((r) => setTimeout(r, 20));
+
+    // Drain while start() is blocked: must reject with 503 rather than falsely claiming gpu0 is free.
+    await assert.rejects(
+      sched.drain("gpu0"),
+      (e: unknown) => e instanceof RejectedError && e.status === 503,
+    );
+    // Releasing the late start must stop it immediately and never adopt it onto the drained device.
+    releaseStart();
+    await new Promise((r) => setTimeout(r, 50));
+    assert.equal(engines.running.has("llama:qwen3.8"), false, "late start after drain must be stopped immediately");
+    const gpu0 = sched.status().devices.find((d) => d.device === "gpu0")!;
+    assert.equal(gpu0.current, null);
+    assert.equal(gpu0.drained, true);
+    await sched.shutdown();
+
+    // Crash during restoreState must fail the switch and keep failedKeys populated (no crash loop).
+    const engines2 = new FakeEngines(cfg);
+    engines2.restoreHook = (inst) => {
+      engines2.running.get(inst.key)?.crash("signal SIGSEGV during restore");
+    };
+    const sched2 = new Scheduler(cfg, engines2, noopLog);
+    sched2.start();
+    await new Promise((r) => setTimeout(r, 60));
+    const starts = engines2.events.filter((e) => e === "start:llama:qwen3.8").length;
+    assert.equal(starts, 1, "crash during restore must not clear failedKeys and crash-loop");
+    assert.equal(sched2.status().devices.find((d) => d.device === "gpu0")!.state, "blocked");
+    await sched2.shutdown();
+  });
+
+  it("rejects drain with 503 while a CLI lease is active and preserves ownership until release", async () => {
+    const cfg = makeConfig("single-client", (raw) => {
+      raw.devices.gpu0.home = "qwen3.8";
+      raw.devices.gpu0.freeMs = 100;
+      raw.devices.gpu0.freedMs = 100;
+      raw.policy.timeouts = { drainTimeoutMs: 1000 };
+    });
+    const engines = new FakeEngines(cfg);
+    const sched = new Scheduler(cfg, engines, noopLog);
+    sched.start();
+    let cliLease: Awaited<ReturnType<Scheduler["enqueue"]>["granted"]> | null = null;
+    let nextLease: Awaited<ReturnType<Scheduler["enqueue"]>["granted"]> | null = null;
+    try {
+      cliLease = await sched.enqueue({ key: "cli:upscale", cls: "interactive", client: "worker" }).granted;
+
+      await assert.rejects(
+        sched.drain("gpu0"),
+        (e: unknown) => e instanceof RejectedError && e.status === 503,
+      );
+      const during = sched.status().devices.find((d) => d.device === "gpu0")!;
+      assert.equal(during.drained, true, "admission must stay closed after drain timeout");
+      assert.ok(
+        during.residents.some((r) => r.key === "cli:upscale"),
+        "CLI reservation must remain visible while process owns device",
+      );
+      assert.ok(
+        during.running.some((r) => r.key === "cli:upscale"),
+        "active CLI lease must remain visible in running",
+      );
+      assert.throws(
+        () => sched.enqueue({ key: "llama:qwen3.8", cls: "chat", client: "worker" }),
+        (e: unknown) => e instanceof RejectedError && e.status === 503,
+      );
+
+      // Simulate CLI process exit by releasing its lease, then retry drain and resume.
+      cliLease.release();
+      cliLease = null;
+      await sched.drain("gpu0");
+      const after = sched.status().devices.find((d) => d.device === "gpu0")!;
+      assert.equal(after.drained, true);
+      assert.equal(after.current, null);
+      assert.equal(after.residents.length, 0);
+      assert.equal(after.running.length, 0);
+      assert.equal(after.transitioning, false);
+
+      sched.resume("gpu0");
+      nextLease = await sched.enqueue({ key: "llama:qwen3.8", cls: "chat", client: "worker" }).granted;
+      assert.equal(nextLease.instance?.key, "llama:qwen3.8");
+    } finally {
+      cliLease?.release();
+      nextLease?.release();
+      await sched.shutdown();
+    }
+  });
+
+  it("rejects reload with 503 while a stale CLI lease is active on a budgeted device and keeps exclusive ownership", async () => {
+    const basePatch = (raw: any) => {
+      raw.devices.gpu0 = {
+        kind: "gpu",
+        uuid: "GPU-0",
+        sharing: "budget",
+        capacityMiB: 15_500,
+        reserveMiB: 512,
+        freeMs: 100,
+        freedMs: 100,
+      };
+      raw.policy.timeouts = { drainTimeoutMs: 1000 };
+    };
+    const cfg = makeConfig("single-client", basePatch);
+    const nextCfg = makeConfig("single-client", (raw) => {
+      basePatch(raw);
+      delete raw.enable.upscale;
+    });
+
+    const engines = new FakeEngines(cfg);
+    const sched = new Scheduler(cfg, engines, noopLog);
+    sched.start();
+    let cliLease: Awaited<ReturnType<Scheduler["enqueue"]>["granted"]> | null = null;
+    let sdHandle: ReturnType<Scheduler["enqueue"]> | null = null;
+    let sdLease: Awaited<ReturnType<Scheduler["enqueue"]>["granted"]> | null = null;
+    let sdLease2: Awaited<ReturnType<Scheduler["enqueue"]>["granted"]> | null = null;
+    try {
+      cliLease = await sched.enqueue({ key: "cli:upscale", cls: "interactive", client: "worker" }).granted;
+
+      let swapped = false;
+      await assert.rejects(
+        sched.applyConfig(nextCfg, () => {
+          swapped = true;
+        }),
+        (e: unknown) =>
+          e instanceof RejectedError &&
+          e.status === 503 &&
+          typeof e.retryAfterMs === "number" &&
+          e.retryAfterMs > 0,
+      );
+      assert.equal(swapped, false, "swap callback must not run on rejected reload");
+      const during = sched.status().devices.find((d) => d.device === "gpu0")!;
+      assert.ok(
+        during.residents.some((r) => r.key === "cli:upscale"),
+        "CLI reservation must remain intact after rejected reload",
+      );
+      assert.ok(
+        during.running.some((r) => r.key === "cli:upscale"),
+        "CLI lease must remain running after rejected reload",
+      );
+
+      // Queue exclusive SD while CLI still owns gpu0: SD must stay queued with no start until CLI releases.
+      sdHandle = sched.enqueue({ key: "runtime:sd-main", groupKey: "qwen-image-21", cls: "interactive", client: "worker" });
+      await new Promise((r) => setTimeout(r, 80));
+      assert.equal(
+        engines.events.filter((e) => e === "start:runtime:sd-main").length,
+        0,
+        "SD must not start while CLI still owns gpu0",
+      );
+      assert.equal(sched.status().devices.find((d) => d.device === "gpu0")!.queue.interactive, 1);
+
+      // Releasing CLI must let SD start promptly (verifying failed reload unpaused scheduling).
+      cliLease.release();
+      cliLease = null;
+      sdLease = await Promise.race([
+        sdHandle.granted,
+        new Promise<never>((_, rej) => setTimeout(() => rej(new Error("timed out waiting for SD grant after CLI exit")), 1500)),
+      ]);
+      sdHandle = null;
+      assert.equal(sdLease.instance?.key, "runtime:sd-main");
+      sdLease.release();
+      sdLease = null;
+
+      // Retry the same reload now that CLI exited: must succeed, remove cli:upscale, and still serve SD.
+      let swapped2 = false;
+      await sched.applyConfig(nextCfg, () => {
+        swapped2 = true;
+      });
+      assert.equal(swapped2, true);
+      assert.throws(() => sched.enqueue({ key: "cli:upscale", cls: "interactive", client: "worker" }));
+      sdLease2 = await sched.enqueue({ key: "runtime:sd-main", groupKey: "qwen-image-21", cls: "interactive", client: "worker" }).granted;
+      assert.equal(sdLease2.instance?.key, "runtime:sd-main");
+    } finally {
+      sdHandle?.cancel("cleanup");
+      cliLease?.release();
+      sdLease?.release();
+      sdLease2?.release();
+      await sched.shutdown();
+    }
+  });
+
+  it("blocks admission of removed/stale keys on idle devices while reload stops another engine", async () => {
+    const basePatch = (raw: any) => {
+      raw.devices.gpu0 = {
+        kind: "gpu",
+        uuid: "GPU-0",
+        sharing: "budget",
+        capacityMiB: 15_500,
+        reserveMiB: 512,
+        freeMs: 100,
+        freedMs: 100,
+      };
+      raw.policy.timeouts = { drainTimeoutMs: 1000 };
+    };
+    const cfg = makeConfig("per-device", basePatch);
+    const nextCfg = makeConfig("per-device", (raw) => {
+      basePatch(raw);
+      raw.runtimes["audio-cpu"].env = { RELOAD_TEST: "1" };
+      delete raw.enable.upscale;
+    });
+
+    const engines = new FakeEngines(cfg);
+    const sched = new Scheduler(cfg, engines, noopLog);
+    sched.start();
+
+    let releaseStop: () => void = () => {};
+    let cliHandle: ReturnType<Scheduler["enqueue"]> | null = null;
+    let cliOutcome: Promise<{ ok: true; lease: Awaited<ReturnType<Scheduler["enqueue"]>["granted"]> } | { ok: false; err: unknown }> | null = null;
+    let sdLease: Awaited<ReturnType<Scheduler["enqueue"]>["granted"]> | null = null;
+    let preCliLease: Awaited<ReturnType<Scheduler["enqueue"]>["granted"]> | null = null;
+
+    try {
+      // Boot and warm runtime:audio-cpu on cpu while gpu0 remains empty.
+      const lfmLease = await sched.enqueue({ key: "runtime:audio-cpu", lane: "lfm3", cls: "chat", client: "audio" }).granted;
+      lfmLease.release();
+      assert.equal(sched.status().devices.find((d) => d.device === "gpu0")!.residents.length, 0);
+
+      // Inverse control first: a stale CLI lease already active before reload must cause 503
+      // without swapping config or stopping runtime:audio-cpu.
+      preCliLease = await sched.enqueue({ key: "cli:upscale", cls: "interactive", client: "worker" }).granted;
+      let inverseSwapped = false;
+      await assert.rejects(
+        sched.applyConfig(nextCfg, () => {
+          inverseSwapped = true;
+        }),
+        (e: unknown) => e instanceof RejectedError && e.status === 503 && (e.retryAfterMs ?? 0) > 0,
+      );
+      assert.equal(inverseSwapped, false, "swap callback must not run when active CLI blocks reload");
+      assert.equal(engines.events.filter((e) => e === "stop:runtime:audio-cpu").length, 0, "must not stop audio-cpu when reload rejects");
+      preCliLease.release();
+      preCliLease = null;
+      await new Promise((r) => setTimeout(r, 20));
+
+      // Gate stop("runtime:audio-cpu") with two promises: stopStarted signals entry, releaseStop lets it finish.
+      let markStopStarted!: () => void;
+      const stopStarted = new Promise<void>((res) => (markStopStarted = res));
+      const stopGateP = new Promise<void>((res) => (releaseStop = res));
+      engines.stopGate = (key) => {
+        if (key !== "runtime:audio-cpu") return Promise.resolve();
+        markStopStarted();
+        return stopGateP;
+      };
+
+      let swapCount = 0;
+      const reloadP = sched.applyConfig(nextCfg, () => {
+        swapCount++;
+      });
+
+      await Promise.race([
+        stopStarted,
+        new Promise<never>((_, rej) => setTimeout(() => rej(new Error("timed out waiting for audio-cpu stop")), 1500)),
+      ]);
+
+      // Enqueue the removed CLI entry while audio-cpu stop is in flight; capture outcome immediately
+      // so an early rejection cannot become an unhandled promise rejection.
+      cliHandle = sched.enqueue({ key: "cli:upscale", cls: "interactive", client: "worker" });
+      cliOutcome = cliHandle.granted.then(
+        (lease) => ({ ok: true as const, lease }),
+        (err) => ({ ok: false as const, err }),
+      );
+      await new Promise((r) => setTimeout(r, 50));
+
+      const gpu0During = sched.status().devices.find((d) => d.device === "gpu0")!;
+      assert.equal(
+        gpu0During.residents.some((r) => r.key === "cli:upscale"),
+        false,
+        "removed CLI entry must not become resident on idle gpu0 during reload",
+      );
+      assert.equal(
+        gpu0During.running.some((r) => r.key === "cli:upscale"),
+        false,
+        "removed CLI entry must not be granted a lease on idle gpu0 during reload",
+      );
+
+      // Open the stop gate: reload must succeed, swap once, reject queued CLI with 503, and leave gpu0 usable.
+      releaseStop();
+      releaseStop = () => {};
+      await Promise.race([
+        reloadP,
+        new Promise<never>((_, rej) => setTimeout(() => rej(new Error("timed out waiting for reload")), 1500)),
+      ]);
+      assert.equal(swapCount, 1, "swap callback must run exactly once");
+
+      const out = await Promise.race([
+        cliOutcome,
+        new Promise<never>((_, rej) => setTimeout(() => rej(new Error("timed out waiting for CLI outcome")), 1500)),
+      ]);
+      assert.equal(out.ok, false, "queued removed CLI entry must reject after reload");
+      assert.ok(!out.ok && out.err instanceof RejectedError && out.err.status === 503);
+
+      // Subsequent pump() must succeed with no stale reservation, and a fresh SD request must run on gpu0.
+      assert.doesNotThrow(() => sched.pump());
+      const gpu0After = sched.status().devices.find((d) => d.device === "gpu0")!;
+      assert.equal(gpu0After.residents.length, 0);
+      sdLease = await Promise.race([
+        sched.enqueue({ key: "runtime:sd-main", groupKey: "qwen-image-21", cls: "interactive", client: "worker" }).granted,
+        new Promise<never>((_, rej) => setTimeout(() => rej(new Error("timed out waiting for fresh SD grant")), 1500)),
+      ]);
+      assert.equal(sdLease.instance?.key, "runtime:sd-main");
+    } finally {
+      releaseStop();
+      engines.stopGate = null;
+      cliHandle?.cancel("cleanup");
+      if (cliOutcome) {
+        const settled = await Promise.race([cliOutcome, new Promise<null>((res) => setTimeout(() => res(null), 200))]);
+        if (settled && settled.ok) settled.lease.release();
+      }
+      preCliLease?.release();
+      sdLease?.release();
+      await sched.shutdown();
+    }
+  });
+
+  it("switches exclusive gpu0 from multi-device strata to SD without disturbing pinned aux on budgeted gpu1", async () => {
+    const cfg = makeConfig("per-device", (raw) => {
+      raw.devices.gpu0.home = undefined;
+      raw.devices.gpu1 = {
+        kind: "gpu",
+        uuid: "GPU-1",
+        sharing: "budget",
+        capacityMiB: 15_500,
+        reserveMiB: 512,
+        freedMs: 100,
+        freeMs: 20,
+        home: "aux",
+      };
+      raw.runtimes.aux = {
+        adapter: "llama-router",
+        binary: "llama",
+        devices: { gpu1: { sharing: "budget", memMiB: 512 } },
+      };
+      raw.enable.lfm3 = {
+        recipe: "audio/lfm3-audio",
+        runtime: "aux",
+        residency: "pinned",
+        memMiB: 4200,
+      };
+      raw.enable.strata = {
+        recipe: "llm/qwen3.8-27b",
+        devices: { gpu0: { sharing: "exclusive" }, gpu1: { sharing: "budget", memMiB: 2500 } },
+        slots: { count: 1, persist: "none" },
+      };
+      raw.endpoints = { openai: { chat: { strata: "strata" } } };
+    });
+    const engines = new FakeEngines(cfg);
+    const sched = new Scheduler(cfg, engines, noopLog);
+    sched.start();
+    let strataLease: Awaited<ReturnType<Scheduler["enqueue"]>["granted"]> | null = null;
+    let sdHandle: ReturnType<Scheduler["enqueue"]> | null = null;
+    let sdLease: Awaited<ReturnType<Scheduler["enqueue"]>["granted"]> | null = null;
+    try {
+      await new Promise((r) => setTimeout(r, 30));
+      const origAux = engines.running.get("runtime:aux")?.inst;
+      assert.ok(origAux, "aux should boot on gpu1 with pinned lfm3");
+
+      strataLease = await sched.enqueue({ key: "llama:strata", cls: "chat", client: "client-a" }).granted;
+      sdHandle = sched.enqueue({ key: "runtime:sd-main", groupKey: "qwen-image-21", cls: "interactive", client: "client-a" });
+      await new Promise((r) => setTimeout(r, 20));
+      strataLease.release();
+      strataLease = null;
+
+      sdLease = await Promise.race([
+        sdHandle.granted,
+        new Promise<never>((_, rej) => setTimeout(() => rej(new Error("timed out waiting for SD grant")), 1500)),
+      ]);
+      assert.equal(sdLease.instance?.key, "runtime:sd-main");
+      assert.equal(engines.events.filter((e) => e === "stop:llama:strata").length, 1);
+      assert.equal(engines.running.get("runtime:aux")?.inst, origAux, "aux must not restart");
+      assert.equal(engines.events.filter((e) => e === "stop:runtime:aux" || e === "unload:runtime:aux:lfm3").length, 0);
+      const gpu1 = sched.status().devices.find((d) => d.device === "gpu1")!;
+      assert.ok(gpu1.residents.some((r) => r.key === "runtime:aux" && r.subModels?.some((m) => m.id === "lfm3" && m.pinned)));
+    } finally {
+      sdHandle?.cancel("cleanup");
+      strataLease?.release();
+      sdLease?.release();
+      await sched.shutdown();
+    }
   });
 });

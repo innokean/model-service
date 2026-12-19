@@ -83,6 +83,7 @@ interface DeviceRuntime {
   slot: DeviceSlot;
   started: number;
   switchOrdinal: number;
+  groupSwitchOrdinal: number;
   currentGroup: string | null;
   /** Active leases keyed by `${engineKey}\0${lane}` -> task id (supports co-resident engines on budgeted devices). */
   running: Map<string, string>;
@@ -117,6 +118,10 @@ export class Scheduler {
   private readonly timers = new Map<string, NodeJS.Timeout>();
   /** Targets marked for immediate unload after a pin released with onRelease:"immediate". */
   private readonly immediateUnloads = new Set<string>();
+  /** True while `applyConfig` is running (serializes overlapping reloads). */
+  private reloading = false;
+  /** Old engine keys whose launch fingerprint changes or disappears during an in-flight reload. */
+  private readonly reloadingKeys = new Set<string>();
   private closed = false;
 
   constructor(
@@ -142,6 +147,7 @@ export class Scheduler {
         slot,
         started: 0,
         switchOrdinal: 0,
+        groupSwitchOrdinal: 0,
         currentGroup: null,
         running: new Map(),
         residentIdleSince: new Map(),
@@ -158,6 +164,9 @@ export class Scheduler {
       });
     }
     this.pool.onChange = () => this.pump();
+    this.pool.onEarlyExit = (key, devices) => {
+      for (const id of devices) this.devs.get(id)?.failedKeys.add(key);
+    };
   }
 
   private handlePinReleased(pin: PinRecord, mode: PinReleaseMode, reason: string) {
@@ -259,6 +268,9 @@ export class Scheduler {
 
     if (entry.adapter === "llama-router-model") {
       const rt = this.cfg.runtimes[entry.runtime]!;
+      if (entry.residency === "swap" && !isBudgetedRuntime(this.cfg, entry.runtime)) {
+        throw new RejectedError(400, `"${model}" is a swap model on exclusive runtime "${entry.runtime}" and cannot be dynamically pinned`);
+      }
       return {
         entryId: entry.id,
         key: `runtime:${entry.runtime}`,
@@ -354,7 +366,7 @@ export class Scheduler {
       if (!r || !r.instance) return false;
       return !target.modelId || r.subModels.has(target.modelId);
     });
-    if (existing && alreadyResident) {
+    if (existing && alreadyResident && !this.reloadingKeys.has(target.key)) {
       const { pin } = this.pins.addOrUpdate({ ...target, client: opts.client, ttlMs, onRelease });
       return this.pins.view(pin);
     }
@@ -590,7 +602,10 @@ export class Scheduler {
       d.running.set(runKey, t.id);
       d.started++;
       d.holdSince = null;
-      if (t.spec.groupKey) d.currentGroup = t.spec.groupKey;
+      if (t.spec.groupKey && t.spec.groupKey !== d.currentGroup) {
+        d.currentGroup = t.spec.groupKey;
+        d.groupSwitchOrdinal = d.started;
+      }
       if (subKey) d.subModelRunning.set(subKey, (d.subModelRunning.get(subKey) ?? 0) + 1);
     }
     let released = false;
@@ -627,6 +642,7 @@ export class Scheduler {
     ];
     for (const c of candidates) {
       if (!c) continue;
+      if (this.reloadingKeys.has(c.key)) continue;
       if (c.devices.some((id) => this.devs.get(id)?.failedKeys.has(c.key))) continue;
       return c;
     }
@@ -637,6 +653,7 @@ export class Scheduler {
     const tasks: TaskView[] = [];
     for (const t of this.tasks.values()) {
       if (t.state !== "ready" && t.state !== "blocked") continue;
+      if (this.reloadingKeys.has(t.spec.key)) continue;
       let state: "ready" | "pending" = "ready";
       let remote = false;
       if (t.state === "blocked") {
@@ -750,14 +767,15 @@ export class Scheduler {
         ...(pinDescriptions.length ? { pinDescriptions } : {}),
         current: cur,
         currentGroup: d.currentGroup,
+        groupSwitchOrdinal: d.groupSwitchOrdinal,
         freeLanes,
         running: d.running.size,
         started: d.started,
         switchOrdinal: d.switchOrdinal,
         lastChat: d.lastChat,
         returnTarget: this.returnTarget(d),
-        eager: d.eager,
-        prewarm: d.prewarm,
+        eager: d.eager && !this.reloadingKeys.has(d.eager.key) ? d.eager : null,
+        prewarm: d.prewarm && !this.reloadingKeys.has(d.prewarm.key) ? d.prewarm : null,
         idleSince: d.idleSince,
         holdSince: d.holdSince,
         idleUnloadMs: d.slot.spec.idleUnloadMs,
@@ -912,12 +930,18 @@ export class Scheduler {
             for (const mid of r.subModels.keys()) d.subModelIdleSince.set(`${key}\0${mid}`, now);
           }
           d.switchOrdinal = d.started;
+          d.groupSwitchOrdinal = d.started;
           d.currentGroup = null;
         }
         this.pump();
       },
       (e: unknown) => {
         const err = e instanceof DeviceError ? e : new DeviceError("start", String(e));
+        if (err.kind === "busy") {
+          // Concurrent transition on a sibling device; wait for it to finish and re-pump.
+          this.pump();
+          return;
+        }
         this.log("scheduler.switch_failed", { devices, key, reason, kind: err.kind, error: err.message });
         if (err.kind === "start") {
           for (const id of devices) this.devs.get(id)!.failedKeys.add(key);
@@ -973,6 +997,10 @@ export class Scheduler {
       },
       (e: unknown) => {
         const err = e instanceof DeviceError ? e : new DeviceError("start", String(e));
+        if (err.kind === "busy") {
+          this.pump();
+          return;
+        }
         this.log("scheduler.load_model_failed", { devices, key, model: modelId, reason, kind: err.kind, error: err.message });
         if (err.kind === "start") {
           for (const t of [...this.tasks.values()]) {
@@ -998,6 +1026,10 @@ export class Scheduler {
         this.pump();
       },
       (e: unknown) => {
+        if (e instanceof DeviceError && e.kind === "busy") {
+          this.pump();
+          return;
+        }
         this.log("scheduler.unload_model_failed", { devices, key, model: modelId, error: String(e) });
         this.pump();
       },
@@ -1056,7 +1088,25 @@ export class Scheduler {
     const deadline = this.now() + this.cfg.policy.timeouts.drainTimeoutMs;
     while ((d.running.size > 0 || d.slot.transitioning) && this.now() < deadline) await sleep(50);
     if (d.running.size > 0) this.log("scheduler.drain_timeout", { device: deviceId, running: [...d.running.values()] });
-    while (d.slot.transitioning) await sleep(50);
+    const transDeadline = this.now() + this.cfg.policy.timeouts.drainTimeoutMs;
+    while (d.slot.transitioning && this.now() < transDeadline) await sleep(50);
+    if (d.slot.transitioning) {
+      this.log("scheduler.drain_transition_timeout", { device: deviceId, current: d.slot.currentKey });
+      throw new RejectedError(
+        503,
+        `${deviceId} is still transitioning after drain timeout; admission remains closed`,
+        5000,
+      );
+    }
+    const activeCli = [...d.running.keys()].filter((runKey) => runKey.startsWith("cli:"));
+    if (activeCli.length > 0) {
+      const cliKeys = [...new Set(activeCli.map((rk) => rk.slice(0, rk.indexOf("\0"))))];
+      throw new RejectedError(
+        503,
+        `${deviceId} still has active CLI owner (${cliKeys.join(", ")}) after drain timeout; admission remains closed`,
+        5000,
+      );
+    }
     await this.pool.stopDevice(deviceId, true);
   }
 
@@ -1075,11 +1125,35 @@ export class Scheduler {
    * and before scheduling resumes, so callers can swap component configs and availability maps first.
    */
   async applyConfig(next: ResolvedConfig, beforePump?: () => void): Promise<{ restarted: string[] }> {
+    if (this.reloading) {
+      throw new RejectedError(409, "configuration reload already in progress", 1000);
+    }
+    this.reloading = true;
     const isStale = (key: string | null) => key !== null && launchFingerprint(this.cfg, key) !== launchFingerprint(next, key);
     const hasStale = (d: DeviceRuntime) => [...d.slot.residents.keys()].some((k) => isStale(k));
     const stale = new Set<string>();
     const paused = new Set<DeviceRuntime>();
     try {
+      // Freeze admission for every old engine key that disappears or changes launch fingerprint
+      // BEFORE any asynchronous drain/stop wait, so idle or unrelated devices cannot start a stale
+      // engine mid-reload while unrelated unchanged work continues uninterrupted.
+      this.reloadingKeys.clear();
+      for (const id of Object.keys(this.cfg.runtimes)) {
+        const k = `runtime:${id}`;
+        if (isStale(k)) this.reloadingKeys.add(k);
+      }
+      for (const e of Object.values(this.cfg.enabled)) {
+        if (e.adapter === "llama" || e.adapter === "http" || e.adapter === "cli") {
+          const k = `${e.adapter}:${e.id}`;
+          if (isStale(k)) this.reloadingKeys.add(k);
+        }
+      }
+      for (const d of this.devs.values()) {
+        for (const k of d.slot.residents.keys()) {
+          if (isStale(k)) this.reloadingKeys.add(k);
+        }
+      }
+
       for (;;) {
         const batch = [...this.devs.values()].filter(
           (d) => !paused.has(d) && (hasStale(d) || d.slot.transitioning),
@@ -1095,26 +1169,51 @@ export class Scheduler {
             const deadline = this.now() + this.cfg.policy.timeouts.drainTimeoutMs;
             while ((d.running.size > 0 || d.slot.transitioning) && this.now() < deadline) await sleep(50);
             if (d.running.size > 0) this.log("scheduler.reload_timeout", { device: d.slot.id, key: d.slot.currentKey, running: [...d.running.values()] });
-            while (d.slot.transitioning) await sleep(50);
-          }),
-        );
-        const stoppedKeys = new Set<string>();
-        const toStop: { dev: DeviceRuntime; key: string }[] = [];
-        for (const d of paused) {
-          for (const key of d.slot.residents.keys()) {
-            if (!isStale(key) || stoppedKeys.has(key)) continue;
-            stoppedKeys.add(key);
-            toStop.push({ dev: d, key });
-          }
-        }
-        await Promise.all(
-          toStop.map(async ({ dev, key }) => {
-            stale.add(key);
-            await this.pool.stopKey(key, true);
-            this.log("scheduler.reload_stopped", { device: dev.slot.id, key });
+            const transDeadline = this.now() + this.cfg.policy.timeouts.drainTimeoutMs;
+            while (d.slot.transitioning && this.now() < transDeadline) await sleep(50);
+            if (d.slot.transitioning) {
+              this.log("scheduler.reload_transition_timeout", { device: d.slot.id, key: d.slot.currentKey });
+              throw new RejectedError(503, `${d.slot.id} is still transitioning; retry reload`, 5000);
+            }
           }),
         );
       }
+
+      const stoppedKeys = new Set<string>();
+      const toStop: { dev: DeviceRuntime; key: string }[] = [];
+      for (const d of paused) {
+        for (const key of d.slot.residents.keys()) {
+          if (!isStale(key) || stoppedKeys.has(key)) continue;
+          stoppedKeys.add(key);
+          toStop.push({ dev: d, key });
+        }
+      }
+
+      // Check every stale CLI key against active leases across all devices BEFORE stopping any engine:
+      // removing a CLI reservation cannot stop its running subprocess, so reject reload and preserve state.
+      const busyCli: string[] = [];
+      for (const { key } of toStop) {
+        if (!key.startsWith("cli:")) continue;
+        const activeDevs = [...this.devs.values()]
+          .filter((d) => this.runningForKey(d, key) > 0)
+          .map((d) => d.slot.id);
+        if (activeDevs.length > 0) busyCli.push(`${key} on ${activeDevs.join("+")}`);
+      }
+      if (busyCli.length > 0) {
+        throw new RejectedError(
+          503,
+          `cannot reload while stale CLI owner is still active (${busyCli.join(", ")}); retry reload`,
+          5000,
+        );
+      }
+
+      await Promise.all(
+        toStop.map(async ({ dev, key }) => {
+          stale.add(key);
+          await this.pool.stopKey(key, true);
+          this.log("scheduler.reload_stopped", { device: dev.slot.id, key });
+        }),
+      );
 
       this.cfg = next;
       this.pool.applyConfig(next);
@@ -1177,16 +1276,22 @@ export class Scheduler {
       for (const t of [...this.tasks.values()]) {
         if (t.state !== "ready" && t.state !== "blocked") continue;
         const r = resolves(t.spec.key);
-        if (!r || r.devices.join() !== t.devices.join() || !r.lanes.includes(t.lane)) {
-          this.finish(t, "failed", new RejectedError(503, `${t.spec.key} was removed or moved by a configuration reload; retry`, 1000));
+        const childEntry = t.spec.modelId ? next.enabled[t.spec.modelId] : null;
+        const childInvalid =
+          !!t.spec.modelId &&
+          (!childEntry || childEntry.adapter !== "llama-router-model" || `runtime:${childEntry.runtime}` !== t.spec.key);
+        if (!r || childInvalid || r.devices.join() !== t.devices.join() || !r.lanes.includes(t.lane)) {
+          this.finish(t, "failed", new RejectedError(503, `${t.spec.modelId ?? t.spec.key} was removed or moved by a configuration reload; retry`, 1000));
         } else {
           t.claims = r.claims;
         }
       }
     } finally {
+      this.reloading = false;
+      this.reloadingKeys.clear();
       for (const d of paused) d.reloading = false;
+      this.pump();
     }
-    this.pump();
     return { restarted: [...stale] };
   }
 

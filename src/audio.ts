@@ -2,9 +2,11 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import { isBudgetedRuntime, routerLane } from "./config/loader.ts";
 import type { EnabledHttp, EnabledLlamaRouterModel, ResolvedConfig } from "./config/types.ts";
 import { clientForRouter } from "./engines/llama-router.ts";
-import { openAiError, writeDrained } from "./gateway.ts";
+import { openAiError } from "./gateway.ts";
+import { bufferView, readBody, writeDrained } from "./http-util.ts";
 import type { Log } from "./log.ts";
-import { RejectedError, type Lease, type Scheduler, type TaskHandle } from "./scheduler/index.ts";
+import { RejectedError, type Scheduler } from "./scheduler/index.ts";
+import { withLease } from "./scheduler/lease.ts";
 
 /**
  * OpenAI-compatible speech endpoints (POST /v1/audio/transcriptions, POST /v1/audio/speech).
@@ -44,17 +46,6 @@ export function audioFormat(b: Buffer): "wav" | "mp3" | null {
   if (b.length >= 3 && b.toString("latin1", 0, 3) === "ID3") return "mp3";
   if (b.length >= 2 && b[0] === 0xff && (b[1]! & 0xe0) === 0xe0) return "mp3";
   return null;
-}
-
-async function readBody(req: IncomingMessage, limit: number): Promise<Buffer> {
-  const chunks: Buffer[] = [];
-  let n = 0;
-  for await (const c of req) {
-    n += (c as Buffer).length;
-    if (n > limit) throw new RejectedError(413, `body larger than ${limit} bytes`);
-    chunks.push(c as Buffer);
-  }
-  return Buffer.concat(chunks);
 }
 
 export class Audio {
@@ -120,38 +111,24 @@ export class Audio {
     return { publicId, entry: this.cfg.enabled[entryId] as EnabledLlamaRouterModel | EnabledHttp };
   }
 
-  private async lease(
-    entry: EnabledLlamaRouterModel | EnabledHttp,
-    label: string,
-    client: string,
-    res: ServerResponse,
-  ): Promise<{ lease: Lease; handle: TaskHandle } | null> {
-    const key = entry.adapter === "llama-router-model" ? `runtime:${entry.runtime}` : `http:${entry.id}`;
-    const lane = entry.adapter === "llama-router-model" ? routerLane(entry, this.cfg) : "0";
-    const handle = this.scheduler.enqueue({
-      key,
+  private leaseSpec(entry: EnabledLlamaRouterModel | EnabledHttp, label: string, client: string) {
+    return {
+      key: entry.adapter === "llama-router-model" ? `runtime:${entry.runtime}` : `http:${entry.id}`,
       ...(entry.adapter === "llama-router-model" ? { modelId: entry.id } : {}),
-      cls: "chat",
-      lane,
+      cls: "chat" as const,
+      lane: entry.adapter === "llama-router-model" ? routerLane(entry, this.cfg) : "0",
       client,
       label,
+    };
+  }
+
+  private normalizeLeaseError(e: unknown): never {
+    const r = e as RejectedError;
+    throw new RejectedError(r.status && r.status !== 499 ? r.status : 503, r.message, {
+      retryAfterMs: r.retryAfterMs,
+      code: r.code,
+      extra: r.extra,
     });
-    const onClose = () => handle.cancel("client closed the request");
-    res.on("close", onClose);
-    try {
-      const lease = await handle.granted;
-      res.off("close", onClose);
-      if (res.destroyed) {
-        lease.release();
-        return null;
-      }
-      return { lease, handle };
-    } catch (e) {
-      res.off("close", onClose);
-      if (res.destroyed) return null;
-      const r = e as RejectedError;
-      throw new RejectedError(r.status && r.status !== 499 ? r.status : 503, r.message, { retryAfterMs: r.retryAfterMs, code: r.code, extra: r.extra });
-    }
   }
 
   async transcribe(req: IncomingMessage, res: ServerResponse, url: URL, client: string): Promise<void> {
@@ -160,7 +137,7 @@ export class Audio {
     let audio: Buffer;
     let params: Record<string, string | undefined>;
     if (ct === "multipart/form-data") {
-      const form = await new Response(new Uint8Array(raw), { headers: { "Content-Type": String(req.headers["content-type"]) } }).formData().catch(() => {
+      const form = await new Response(bufferView(raw), { headers: { "Content-Type": String(req.headers["content-type"]) } }).formData().catch(() => {
         throw new RejectedError(400, "malformed multipart body");
       });
       const file = form.get("file");
@@ -183,54 +160,48 @@ export class Audio {
     const seconds = kind === "wav" ? wavSeconds(audio)! : audio.length / 16_000;
     if (kind === "wav" && seconds > maxSeconds) throw new RejectedError(413, `the audio is ${Math.round(seconds)} s long, above the ${maxSeconds} s limit of ${publicId}`);
 
-    const got = await this.lease(entry, `stt ${publicId}`, client, res);
-    if (!got) return;
-    const { lease } = got;
-    const inst = lease.instance!;
-    const ac = new AbortController();
-    const onClose = () => ac.abort(new Error("client closed the request"));
-    res.on("close", onClose);
     const deadlineMs = this.t.baseDeadlineMs + seconds * 500;
-    let hung: string | undefined;
-    const deadline = setTimeout(() => {
-      hung = `no transcript within ${Math.round(deadlineMs)} ms`;
-      ac.abort(new Error(hung));
-    }, deadlineMs);
-    const t0 = Date.now();
     try {
-      if (entry.adapter === "llama-router-model") {
-        await clientForRouter(this.cfg, inst).ensure(entry.id, { manageSwap: !isBudgetedRuntime(this.cfg, entry.runtime) });
-      }
-      const form = new FormData();
-      form.set("file", new Blob([new Uint8Array(audio)], { type: kind === "wav" ? "audio/wav" : "audio/mpeg" }), `audio.${kind}`);
-      form.set("model", entry.id);
-      form.set("response_format", "json");
-      if (params.language) form.set("language", params.language);
-      if (params.prompt) form.set("prompt", params.prompt);
-      const up = await fetch(`${inst.baseUrl}/v1/audio/transcriptions`, { method: "POST", headers: inst.headers, body: form, signal: ac.signal });
-      const text = await up.text();
-      if (!up.ok) {
-        lease.release({ failed: true });
-        res.writeHead(up.status >= 500 ? 502 : up.status, { "Content-Type": "application/json" });
-        return void res.end(text.startsWith("{") ? text : JSON.stringify(openAiError(up.status, text.slice(0, 500))));
-      }
-      lease.release();
-      const transcript = String((JSON.parse(text) as { text?: unknown }).text ?? "").trim();
-      this.log("audio.transcribed", { model: publicId, seconds: Math.round(seconds * 10) / 10, ms: Date.now() - t0 });
-      if (format === "text") {
-        res.writeHead(200, { "Content-Type": "text/plain; charset=utf-8" });
-        return void res.end(transcript);
-      }
-      res.writeHead(200, { "Content-Type": "application/json" });
-      res.end(JSON.stringify(format === "verbose_json" ? { text: transcript, duration: seconds, model: publicId } : { text: transcript }));
+      await withLease(this.scheduler, this.leaseSpec(entry, `stt ${publicId}`, client), res, {}, async (ctx) => {
+        const inst = ctx.lease.instance!;
+        const t0 = Date.now();
+        try {
+          if (entry.adapter === "llama-router-model") {
+            await clientForRouter(this.cfg, inst).ensure(entry.id, { manageSwap: !isBudgetedRuntime(this.cfg, entry.runtime) });
+          }
+          // Arm inference deadline AFTER router model load completes (load has its own loadTimeoutMs).
+          ctx.armDeadline(deadlineMs, `no transcript within ${Math.round(deadlineMs)} ms`);
+          const form = new FormData();
+          form.set("file", new Blob([bufferView(audio)], { type: kind === "wav" ? "audio/wav" : "audio/mpeg" }), `audio.${kind}`);
+          form.set("model", entry.id);
+          form.set("response_format", "json");
+          if (params.language) form.set("language", params.language);
+          if (params.prompt) form.set("prompt", params.prompt);
+          const up = await fetch(`${inst.baseUrl}/v1/audio/transcriptions`, { method: "POST", headers: inst.headers, body: form, signal: ctx.signal });
+          const text = await up.text();
+          if (!up.ok) {
+            ctx.release({ failed: true });
+            res.writeHead(up.status >= 500 ? 502 : up.status, { "Content-Type": "application/json" });
+            return void res.end(text.startsWith("{") ? text : JSON.stringify(openAiError(up.status, text.slice(0, 500))));
+          }
+          ctx.release();
+          const transcript = String((JSON.parse(text) as { text?: unknown }).text ?? "").trim();
+          this.log("audio.transcribed", { model: publicId, seconds: Math.round(seconds * 10) / 10, ms: Date.now() - t0 });
+          if (format === "text") {
+            res.writeHead(200, { "Content-Type": "text/plain; charset=utf-8" });
+            return void res.end(transcript);
+          }
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify(format === "verbose_json" ? { text: transcript, duration: seconds, model: publicId } : { text: transcript }));
+        } catch (e) {
+          const modelOpt = entry.adapter === "llama-router-model" ? { model: entry.id } : {};
+          ctx.release(ctx.hung ? { failed: true, hung: ctx.hung, ...modelOpt } : { failed: true });
+          if (ctx.closed || res.destroyed) return;
+          throw new RejectedError(503, ctx.hung ? `the transcription engine stopped answering (${ctx.hung}); it is being reloaded` : `transcription failed: ${(e as Error).message}`);
+        }
+      });
     } catch (e) {
-      const modelOpt = entry.adapter === "llama-router-model" ? { model: entry.id } : {};
-      lease.release(hung ? { failed: true, hung, ...modelOpt } : { failed: true });
-      if (res.destroyed) return;
-      throw new RejectedError(503, hung ? `the transcription engine stopped answering (${hung}); it is being reloaded` : `transcription failed: ${(e as Error).message}`);
-    } finally {
-      clearTimeout(deadline);
-      res.off("close", onClose);
+      this.normalizeLeaseError(e);
     }
   }
 
@@ -249,90 +220,86 @@ export class Audio {
     const stream = body.stream === true;
     if (stream && fmt === "wav") throw new RejectedError(400, 'streaming needs response_format "pcm16" (or "pcm")');
 
-    const got = await this.lease(entry, `tts ${publicId}`, client, res);
-    if (!got) return;
-    const { lease } = got;
-    const inst = lease.instance!;
-    const ac = new AbortController();
-    let closed = false;
-    const onClose = () => {
-      closed = true;
-      ac.abort(new Error("client closed the request"));
-    };
-    res.on("close", onClose);
-    let hung: string | undefined;
-    const trip = (why: string) => {
-      hung = why;
-      ac.abort(new Error(why));
-    };
     const deadlineMs = this.t.baseDeadlineMs + input.length * 100;
-    const deadline = setTimeout(() => trip(`no complete audio within ${deadlineMs} ms`), deadlineMs);
-    let stall: NodeJS.Timeout | undefined;
-    const alive = () => {
-      clearTimeout(stall);
-      stall = setTimeout(() => trip(`no audio from engine for ${this.t.ttsStallMs} ms`), this.t.ttsStallMs);
-    };
-    const t0 = Date.now();
-    let bytes = 0;
-    let firstMs: number | null = null;
     try {
-      if (entry.adapter === "llama-router-model") {
-        await clientForRouter(this.cfg, inst).ensure(entry.id, { manageSwap: !isBudgetedRuntime(this.cfg, entry.runtime) });
-      }
-      alive();
-      const upstreamPath = entry.adapter === "llama-router-model" ? "/tts" : "/v1/audio/speech";
-      const up = await fetch(`${inst.baseUrl}${upstreamPath}`, {
-        method: "POST",
-        headers: { ...inst.headers, "Content-Type": "application/json" },
-        body: JSON.stringify({
-          ...cap.request,
-          model: entry.id,
-          input,
-          ...(voice !== undefined ? { voice } : {}),
-          response_format: fmt === "wav" ? "wav" : "pcm16",
-          stream,
-          ...(typeof body.seed === "number" ? { seed: body.seed } : {}),
-          ...(typeof body.speed === "number" ? { speed: body.speed } : {}),
-        }),
-        signal: ac.signal,
-      });
-      if (!up.ok) {
-        const text = await up.text();
-        lease.release({ failed: true });
-        res.writeHead(up.status >= 500 ? 502 : up.status, { "Content-Type": "application/json" });
-        return void res.end(text.startsWith("{") ? text : JSON.stringify(openAiError(up.status, text.slice(0, 500))));
-      }
-      res.writeHead(200, {
-        "Content-Type": fmt === "wav" ? "audio/wav" : `audio/pcm;rate=${cap.sampleRate};encoding=signed-int;bits=16`,
-        "Cache-Control": "no-store",
-        "X-Sample-Rate": String(cap.sampleRate),
-      });
-      const reader = up.body!.getReader();
-      for (;;) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        alive();
-        firstMs ??= Date.now() - t0;
-        bytes += value.length;
-        if (!(await writeDrained(res, value, this.t.ttsStallMs))) {
-          ac.abort(new Error("client too slow or gone"));
-          break;
+      await withLease(this.scheduler, this.leaseSpec(entry, `tts ${publicId}`, client), res, {}, async (ctx) => {
+        const inst = ctx.lease.instance!;
+        const t0 = Date.now();
+        let bytes = 0;
+        let firstMs: number | null = null;
+        try {
+          if (entry.adapter === "llama-router-model") {
+            await clientForRouter(this.cfg, inst).ensure(entry.id, { manageSwap: !isBudgetedRuntime(this.cfg, entry.runtime) });
+          }
+          // Arm deadline & stall timers AFTER router model load completes.
+          ctx.armDeadline(deadlineMs, `no complete audio within ${deadlineMs} ms`);
+          ctx.touchStall(this.t.ttsStallMs, `no audio from engine for ${this.t.ttsStallMs} ms`);
+          const upstreamPath = entry.adapter === "llama-router-model" ? "/tts" : "/v1/audio/speech";
+          const up = await fetch(`${inst.baseUrl}${upstreamPath}`, {
+            method: "POST",
+            headers: { ...inst.headers, "Content-Type": "application/json" },
+            body: JSON.stringify({
+              ...cap.request,
+              model: entry.id,
+              input,
+              ...(voice !== undefined ? { voice } : {}),
+              response_format: fmt === "wav" ? "wav" : "pcm16",
+              stream,
+              ...(typeof body.seed === "number" ? { seed: body.seed } : {}),
+              ...(typeof body.speed === "number" ? { speed: body.speed } : {}),
+            }),
+            signal: ctx.signal,
+          });
+          if (!up.ok) {
+            const text = await up.text();
+            ctx.release({ failed: true });
+            res.writeHead(up.status >= 500 ? 502 : up.status, { "Content-Type": "application/json" });
+            return void res.end(text.startsWith("{") ? text : JSON.stringify(openAiError(up.status, text.slice(0, 500))));
+          }
+          res.writeHead(200, {
+            "Content-Type": fmt === "wav" ? "audio/wav" : `audio/pcm;rate=${cap.sampleRate};encoding=signed-int;bits=16`,
+            "Cache-Control": "no-store",
+            "X-Sample-Rate": String(cap.sampleRate),
+          });
+          const reader = up.body!.getReader();
+          for (;;) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            firstMs ??= Date.now() - t0;
+            bytes += value.length;
+            ctx.pauseStall();
+            if (!(await writeDrained(res, value, this.t.ttsStallMs))) {
+              await reader.cancel().catch(() => {});
+              if (!res.destroyed && !res.writableEnded) res.destroy();
+              ctx.release({ failed: true });
+              return;
+            }
+            ctx.touchStall(this.t.ttsStallMs, `no audio from engine for ${this.t.ttsStallMs} ms`);
+          }
+          ctx.release(ctx.closed ? { failed: true } : {});
+          res.end();
+        } catch (e) {
+          const modelOpt = entry.adapter === "llama-router-model" ? { model: entry.id } : {};
+          ctx.release(ctx.hung ? { failed: true, hung: ctx.hung, ...modelOpt } : { failed: true });
+          if (ctx.closed || res.destroyed) return;
+          const msg = ctx.hung ? `the speech engine stopped answering (${ctx.hung}); it is being reloaded` : `speech failed: ${(e as Error).message}`;
+          if (!res.headersSent) throw new RejectedError(503, msg);
+          res.destroy(new Error(msg));
+        } finally {
+          this.log("audio.spoken", {
+            model: publicId,
+            chars: input.length,
+            stream,
+            bytes,
+            firstMs,
+            ms: Date.now() - t0,
+            ...(ctx.hung ? { hung: ctx.hung } : {}),
+            ...(ctx.closed ? { closed: ctx.closed } : {}),
+          });
         }
-      }
-      lease.release(closed ? { failed: true } : {});
-      res.end();
+      });
     } catch (e) {
-      const modelOpt = entry.adapter === "llama-router-model" ? { model: entry.id } : {};
-      lease.release(hung ? { failed: true, hung, ...modelOpt } : { failed: true });
-      if (closed || res.destroyed) return;
-      const msg = hung ? `the speech engine stopped answering (${hung}); it is being reloaded` : `speech failed: ${(e as Error).message}`;
-      if (!res.headersSent) throw new RejectedError(503, msg);
-      res.destroy(new Error(msg));
-    } finally {
-      clearTimeout(deadline);
-      clearTimeout(stall);
-      res.off("close", onClose);
-      this.log("audio.spoken", { model: publicId, chars: input.length, stream, bytes, firstMs, ms: Date.now() - t0, ...(hung ? { hung } : {}), ...(closed ? { closed } : {}) });
+      this.normalizeLeaseError(e);
     }
   }
 }

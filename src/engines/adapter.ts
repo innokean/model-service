@@ -47,6 +47,8 @@ export interface Instance {
   fingerprint?: string;
   /** llama only: slots written since the last save/restore (used for skipIfClean). */
   dirtySlots?: Set<number>;
+  /** Optional lifecycle hook invoked when a request targets `lane` (e.g. marks llama slot dirty). */
+  onRequest?: (lane: string) => void;
 }
 
 export interface SaveResult {
@@ -262,7 +264,7 @@ export async function spawnAndWait(
     files?: string[];
     timeoutMs: number;
     baseUrl: string;
-    ready: (baseUrl: string) => Promise<boolean>;
+    ready: (baseUrl: string, signal: AbortSignal) => Promise<boolean>;
   },
 ): Promise<{ rec: ProcRecord; exited: Promise<string> }> {
   mkdirSync(ctx.logDir, { recursive: true });
@@ -302,7 +304,8 @@ export async function spawnAndWait(
         `${o.name} exited during startup (${exitReason}):\n${logTail(logFile)}`,
       );
     }
-    if (await o.ready(o.baseUrl).catch(() => false)) {
+    const probeMs = Math.min(5000, Math.max(500, deadline - Date.now()));
+    if (await o.ready(o.baseUrl, AbortSignal.timeout(probeMs)).catch(() => false)) {
       if (rec.container) {
         // Resolve the container ID while the --rm container is still alive so verifyFreed can
         // attribute any lingering GPU PIDs after `stop` removes it.

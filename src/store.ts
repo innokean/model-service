@@ -150,6 +150,10 @@ export class Store {
     return this.task(id)!.attempt;
   }
 
+  revertAttempt(id: string): void {
+    this.db.prepare("UPDATE tasks SET attempt = MAX(0, attempt - 1) WHERE id = ?").run(id);
+  }
+
   setTask(id: string, state: TaskState, result: unknown, error: string | null = null) {
     const terminal = state !== "accepted" && state !== "running";
     this.db

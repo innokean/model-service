@@ -2772,8 +2772,20 @@ export function validateLoraSelection(
     throw new LoraRequestError('"lora" must be an array of { id, strength? }');
   if (!raw.length) return null;
   const declared = Object.keys(entry.loras);
-  if (!declared.length)
-    throw new LoraRequestError(`"${entry.id}" declares no adapters`);
+  if (!declared.length) {
+    const reqIds = raw
+      .map((item) =>
+        typeof item === "object" && item !== null && typeof (item as Json).id === "string"
+          ? ((item as Json).id as string)
+          : null,
+      )
+      .filter((x): x is string => !!x);
+    throw new LoraRequestError(
+      reqIds.length
+        ? `unknown adapter ${reqIds.map((x) => `"${x}"`).join(", ")}: "${entry.id}" declares no adapters`
+        : `"${entry.id}" declares no adapters`,
+    );
+  }
   if (raw.length > MAX_LORAS_PER_REQUEST)
     throw new LoraRequestError(
       `at most ${MAX_LORAS_PER_REQUEST} adapters per request`,
@@ -2789,7 +2801,7 @@ export function validateLoraSelection(
         : null;
     if (!o || typeof o.id !== "string")
       throw new LoraRequestError('each "lora" item needs a string "id"');
-    const spec = entry.loras[o.id];
+    const spec = Object.hasOwn(entry.loras, o.id) ? entry.loras[o.id] : undefined;
     if (!spec)
       throw new LoraRequestError(
         `unknown adapter "${o.id}" for "${entry.id}"; declared: ${declared.join(", ")}`,

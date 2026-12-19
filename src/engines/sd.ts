@@ -107,7 +107,7 @@ export async function startSd(ctx: AdapterContext, rt: SdRuntimeSpec): Promise<I
     files: launchFiles(ctx.cfg, engineKey),
     timeoutMs: rt.readyTimeoutMs,
     baseUrl,
-    ready: async (u) => (await fetch(`${u}/sdcpp/v1/models/status`)).ok,
+    ready: async (u, signal) => (await fetch(`${u}/sdcpp/v1/models/status`, { signal })).ok,
   });
 
   const inst: Instance = {

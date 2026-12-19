@@ -53,9 +53,10 @@ export async function startLlama(ctx: AdapterContext, entry: EnabledLlama): Prom
     mounts: persist !== "none" ? [{ host: ctx.slotDir, container: ctx.slotDir }] : undefined,
     timeoutMs: entry.readyTimeoutMs,
     baseUrl,
-    ready: async (u) => (await fetch(`${u}/health`, { headers })).ok,
+    ready: async (u, signal) => (await fetch(`${u}/health`, { headers, signal })).ok,
   });
 
+  const dirtySlots = new Set<number>();
   const inst: Instance = {
     key: engineKey,
     kind: "llama",
@@ -66,7 +67,11 @@ export async function startLlama(ctx: AdapterContext, entry: EnabledLlama): Prom
     proc: rec,
     exited,
     fingerprint,
-    dirtySlots: new Set(),
+    dirtySlots,
+    onRequest: (lane) => {
+      const slot = Number(lane);
+      if (Number.isInteger(slot) && slot >= 0) dirtySlots.add(slot);
+    },
   };
 
   try {
@@ -79,8 +84,11 @@ export async function startLlama(ctx: AdapterContext, entry: EnabledLlama): Prom
   return inst;
 }
 
+const VERIFY_TIMEOUT_MS = 10_000;
+const SLOT_IO_TIMEOUT_MS = 120_000;
+
 async function verifyLlama(inst: Instance, entry: EnabledLlama) {
-  const propsRes = await fetch(`${inst.baseUrl}/props`, { headers: inst.headers });
+  const propsRes = await fetch(`${inst.baseUrl}/props`, { headers: inst.headers, signal: AbortSignal.timeout(VERIFY_TIMEOUT_MS) });
   if (!propsRes.ok) throw new StartError(`${entry.id}: /props returned HTTP ${propsRes.status}`);
   const props = (await propsRes.json()) as Record<string, unknown>;
   const path = typeof props.model_path === "string" ? props.model_path : null;
@@ -92,7 +100,7 @@ async function verifyLlama(inst: Instance, entry: EnabledLlama) {
   if (train !== null && want > train) {
     throw new StartError(`${entry.id}: slot window ${want} exceeds model training context ${train}`);
   }
-  const slotsRes = await fetch(`${inst.baseUrl}/slots`, { headers: inst.headers });
+  const slotsRes = await fetch(`${inst.baseUrl}/slots`, { headers: inst.headers, signal: AbortSignal.timeout(VERIFY_TIMEOUT_MS) });
   if (!slotsRes.ok) throw new StartError(`${entry.id}: /slots returned HTTP ${slotsRes.status}`);
   const slots = (await slotsRes.json()) as { id: number; n_ctx: number }[];
   if (slots.length !== entry.slots.count) {
@@ -119,6 +127,7 @@ export async function saveLlamaSlot(ctx: AdapterContext, inst: Instance, entry: 
     method: "POST",
     headers: { ...inst.headers, "Content-Type": "application/json" },
     body: JSON.stringify({ filename }),
+    signal: AbortSignal.timeout(SLOT_IO_TIMEOUT_MS),
   });
   if (!r.ok) throw new Error(`slot ${persist.slot} save: HTTP ${r.status} ${(await r.text()).slice(0, 200)}`);
   const tokens = ((await r.json()) as { n_saved?: number }).n_saved ?? 0;
@@ -166,6 +175,7 @@ export async function restoreLlamaSlot(ctx: AdapterContext, inst: Instance, entr
     method: "POST",
     headers: { ...inst.headers, "Content-Type": "application/json" },
     body: JSON.stringify({ filename }),
+    signal: AbortSignal.timeout(SLOT_IO_TIMEOUT_MS),
   });
   if (!r.ok) {
     rmSync(fullPath, { force: true });

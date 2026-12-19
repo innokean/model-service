@@ -114,6 +114,7 @@ async function main() {
       store.close();
       lock.close();
       log("service.stopped");
+      await log.flush?.();
       process.exit(0);
     })();
   };

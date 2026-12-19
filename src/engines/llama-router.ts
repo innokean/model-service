@@ -122,7 +122,7 @@ export async function startLlamaRouter(ctx: AdapterContext, rt: LlamaRouterRunti
     mounts: [{ host: ini, container: ini, readonly: true }],
     timeoutMs: rt.readyTimeoutMs,
     baseUrl,
-    ready: async (u) => (await fetch(`${u}/health`, { headers })).ok,
+    ready: async (u, signal) => (await fetch(`${u}/health`, { headers, signal })).ok,
   });
 
   const inst: Instance = {

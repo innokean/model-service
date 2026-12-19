@@ -6,9 +6,9 @@ import { LoraRequestError, validateLoraSelection } from "./config/loader.ts";
 import type { Cls, EnabledCli, EnabledSdRecipe, LoraSelection, ResolvedConfig, SdRuntimeSpec } from "./config/types.ts";
 import { EngineHungError, type EngineManager } from "./engines/adapter.ts";
 import { CliInputError, validateCliInputs } from "./engines/cli.ts";
-import { SdClient } from "./engines/sd.ts";
+import { SdClient, SdError } from "./engines/sd.ts";
 import type { Log } from "./log.ts";
-import { RejectedError, type Lease, type Scheduler, type TaskHandle } from "./scheduler/index.ts";
+import { RejectedError, type Lease, type Scheduler, type TaskHandle, type TaskSpec } from "./scheduler/index.ts";
 import type { DurableTaskRow, Store } from "./store.ts";
 
 /**
@@ -31,7 +31,11 @@ export class TaskError extends Error {
 
 /** sd-server addresses adapters relative to `loras/`, so strip the category from the link id. */
 export function sdLoraPath(entry: EnabledSdRecipe, loraId: string): string {
-  return entry.loras[loraId]!.modelId!.replace(/^loras\//, "");
+  const spec = Object.hasOwn(entry.loras, loraId) ? entry.loras[loraId] : undefined;
+  if (!spec?.modelId) {
+    throw new LoraRequestError(`unknown adapter "${loraId}" for "${entry.id}"`);
+  }
+  return spec.modelId.replace(/^loras\//, "");
 }
 
 export interface SdTaskBody {
@@ -96,6 +100,37 @@ function hungOf(err: unknown): { failed: true; hung?: string } {
   if (e instanceof EngineHungError) return { failed: true, hung: e.message };
   if (e?.name === "TimeoutError") return { failed: true, hung: `no answer from engine: ${e.message}` };
   return { failed: true };
+}
+
+/** Deterministic JSON serialization with sorted object keys for idempotency hashing. */
+function canonicalJson(v: unknown): string {
+  if (v === null || typeof v !== "object") return JSON.stringify(v);
+  if (Array.isArray(v)) return `[${v.map(canonicalJson).join(",")}]`;
+  const entries = Object.entries(v as Record<string, unknown>)
+    .filter(([, val]) => val !== undefined)
+    .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+  return `{${entries.map(([k, val]) => `${JSON.stringify(k)}:${canonicalJson(val)}`).join(",")}}`;
+}
+
+function abortableSleep(ms: number, signal: AbortSignal): Promise<void> {
+  if (signal.aborted) return Promise.resolve();
+  return new Promise((resolve) => {
+    const onAbort = () => {
+      clearTimeout(t);
+      resolve();
+    };
+    const t = setTimeout(() => {
+      signal.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+function isRetryableSdError(err: unknown): boolean {
+  if (err instanceof LoraRequestError || err instanceof TaskError) return false;
+  if (err instanceof SdError && err.status >= 400 && err.status < 500) return false;
+  return true;
 }
 
 export class Tasks {
@@ -247,17 +282,47 @@ export class Tasks {
     };
   }
 
-  async submit(client: string, raw: unknown): Promise<{ status: number; task: Record<string, unknown> }> {
+  async submit(
+    client: string,
+    raw: unknown,
+    opts: { allowRetryCancelled?: boolean } = {},
+  ): Promise<{ status: number; task: Record<string, unknown> }> {
+    const rawObj = typeof raw === "object" && raw !== null && !Array.isArray(raw) ? (raw as Record<string, unknown>) : null;
+    const rawIdem = typeof rawObj?.idempotencyKey === "string" ? rawObj.idempotencyKey.trim() : "";
+    const legacyHash = sha256(Buffer.from(JSON.stringify(raw)));
+
+    // Allow exact legacy replays of an existing committed/in-flight task even if recipe files or
+    // defaults changed since submission.
+    const preExisting = rawIdem ? this.store.taskByKey(client, rawIdem) : undefined;
+    if (
+      preExisting &&
+      !(preExisting.state === "cancelled" && opts.allowRetryCancelled && !this.running.has(preExisting.id)) &&
+      preExisting.bodyHash === legacyHash
+    ) {
+      return { status: 200, task: this.summary(preExisting) };
+    }
+
     const body = structuredClone(this.validate(raw));
-    this.scheduler.checkClient(client, body.kind === "sd" ? `runtime:${(this.cfg.enabled[body.recipe] as EnabledSdRecipe).runtime}` : `cli:${body.recipe}`);
-    const bodyHash = sha256(Buffer.from(JSON.stringify(raw)));
+    const bodyHash = sha256(Buffer.from(canonicalJson(body)));
     const existing = this.store.taskByKey(client, body.idempotencyKey);
+    let replaceCancelledId: string | null = null;
     if (existing) {
-      if (existing.bodyHash !== bodyHash) {
+      const hashMatches = existing.bodyHash === bodyHash || existing.bodyHash === legacyHash;
+      if (!hashMatches) {
         throw new TaskError(409, `idempotencyKey "${body.idempotencyKey}" was used for a different task (${existing.id})`);
       }
-      return { status: 200, task: this.summary(existing) };
+      if (existing.state === "cancelled" && opts.allowRetryCancelled && !this.running.has(existing.id)) {
+        // Defer deletion until exclusivity, queue, and disk checks pass so a rejected retry never
+        // destroys the original cancelled record.
+        replaceCancelledId = existing.id;
+      } else {
+        return { status: 200, task: this.summary(existing) };
+      }
     }
+    this.scheduler.checkClient(
+      client,
+      body.kind === "sd" ? `runtime:${(this.cfg.enabled[body.recipe] as EnabledSdRecipe).runtime}` : `cli:${body.recipe}`,
+    );
     if (this.running.size >= this.cfg.policy.limits.maxQueuedTasks) {
       throw new TaskError(503, `${this.running.size} tasks queued/running; limit is ${this.cfg.policy.limits.maxQueuedTasks}`);
     }
@@ -268,6 +333,7 @@ export class Tasks {
     }
     if (body.kind === "sd" && body.seed === undefined) body.seed = randomInt(0, 2 ** 32);
     const id = randomUUID();
+    if (replaceCancelledId) this.store.deleteTask(replaceCancelledId);
     this.store.insertTask({ id, client, idem: body.idempotencyKey, bodyHash, body, createdAt: Date.now() });
     this.log("task.accepted", { task: id, client, kind: body.kind, recipe: body.recipe });
     this.start(id, client, body);
@@ -333,6 +399,7 @@ export class Tasks {
     }
     let removed = 0;
     for (const dir of readdirSync(this.blobs.dir)) {
+      if (!/^[0-9a-f]{2}$/.test(dir)) continue;
       for (const f of readdirSync(join(this.blobs.dir, dir))) {
         const p = join(this.blobs.dir, dir, f);
         if (!referenced.has(f) && statSync(p).mtimeMs < cutoff) {
@@ -346,10 +413,17 @@ export class Tasks {
 
   async shutdown() {
     this.stopping = true;
-    await this.scheduler.shutdown();
+    // Abort running CLI subprocesses / in-flight sd renders FIRST so their leases release promptly
+    // before scheduler.shutdown() drains devices (instead of waiting out drainTimeoutMs).
+    for (const r of this.running.values()) {
+      r.ac.abort(new Error("model-service shutting down"));
+      r.handle?.cancel("model-service shutting down");
+      for (const [sdJob, sd] of r.sdJobs) void sd.cancel(sdJob).catch(() => {});
+    }
     let timer: NodeJS.Timeout | undefined;
     await Promise.race([Promise.all([...this.running.values()].map((r) => r.done)), new Promise<void>((res) => (timer = setTimeout(res, 10_000)))]);
     clearTimeout(timer);
+    await this.scheduler.shutdown();
   }
 
   activeCount(): number {
@@ -392,42 +466,188 @@ export class Tasks {
     }
   }
 
+  /**
+   * Acquire a scheduler lease, retrying transient device-availability 503 rejections that carry
+   * `retryAfterMs` (no structured error code such as `insufficient_vram` or `resource_busy`)
+   * up to `waitDeadline`. Permanent failures (4xx, blocked, drained, pin capacity) propagate immediately.
+   */
+  private async acquireLease(id: string, spec: TaskSpec, r: RunningTask, waitDeadline: number): Promise<Lease | null> {
+    for (;;) {
+      if (this.stopping) return null;
+      if (r.cancelled) throw new Error("cancelled");
+      try {
+        r.handle = this.scheduler.enqueue(spec);
+        return await r.handle.granted;
+      } catch (err) {
+        if (this.stopping) return null;
+        if (r.cancelled) throw new Error("cancelled");
+        if (
+          err instanceof RejectedError &&
+          err.status === 503 &&
+          err.retryAfterMs &&
+          !err.code &&
+          Date.now() < waitDeadline
+        ) {
+          const delay = Math.min(err.retryAfterMs, 15_000, Math.max(0, waitDeadline - Date.now()));
+          this.log("task.lease_retry", { task: id, key: spec.key, delayMs: delay, reason: err.message });
+          await abortableSleep(delay, r.ac.signal);
+          continue;
+        }
+        throw err;
+      }
+    }
+  }
+
   private async runSd(id: string, client: string, body: SdTaskBody, r: RunningTask) {
-    const entry = this.cfg.enabled[body.recipe] as EnabledSdRecipe;
-    const rt = this.cfg.runtimes[entry.runtime] as SdRuntimeSpec;
     const cls: Cls = body.priority ?? "interactive";
-    const sample = mergeSample(entry.sample, body.sample);
     const n = body.n ?? 1;
     const baseSeed = body.seed ?? 0;
+    const expectedSeeds = Array.from({ length: n }, (_, i) => (baseSeed + i) % 2 ** 32);
+    const waitDeadline = Date.now() + Math.min(body.deadlineMs ?? 10 * 60_000, 10 * 60_000);
+
+    const resolveLiveSd = () => {
+      const entry = this.cfg.enabled[body.recipe] as EnabledSdRecipe | undefined;
+      if (!entry || entry.adapter !== "sd-recipe") {
+        throw new TaskError(400, `recipe "${body.recipe}" is no longer enabled`);
+      }
+      const rt = this.cfg.runtimes[entry.runtime] as SdRuntimeSpec | undefined;
+      if (!rt || rt.adapter !== "sd") {
+        throw new TaskError(400, `runtime "${entry.runtime}" is no longer enabled`);
+      }
+      const why = this.unavailable.get(entry.id) ?? this.unavailable.get(`runtime:${entry.runtime}`);
+      if (why) throw new TaskError(503, `recipe "${entry.id}" is unavailable: ${why}`);
+      // Validate named adapters against the live catalogue + availability while keeping submit-frozen strengths.
+      const lora = body.lora?.length ? validateLoraSelection(entry, body.lora, this.unavailable) : null;
+      const sample = mergeSample(entry.sample, body.sample);
+      const specHash = sha256(
+        Buffer.from(
+          canonicalJson({
+            recipe: entry.id,
+            sdRecipe: entry.sdRecipe,
+            models: entry.models,
+            sample,
+            width: body.width,
+            height: body.height,
+            prompt: body.prompt,
+            initImage: body.initImage ?? null,
+            strength: body.strength ?? null,
+            references: body.references ?? null,
+            lora: lora?.map((l) => ({ path: sdLoraPath(entry, l.id), strength: l.strength })) ?? null,
+          }),
+        ),
+      );
+      return { entry, rt, sample, lora, specHash };
+    };
+
+    const initial = resolveLiveSd();
+    const initialSpecHash = initial.specHash;
+
+    // Resume from any already-rendered images persisted during an earlier attempt, keyed by
+    // original index and verified against expected seed + recipe specHash so missing prefix/middle
+    // blobs never produce duplicate seeds and recipe edits never mix two recipes in one result.
+    type CheckpointImage = { index?: number; seed: number; blob: string; renderMs: number };
+    const prevResult = this.store.task(id)?.result as { specHash?: string; images?: CheckpointImage[] } | null;
+    if (prevResult?.specHash && prevResult.specHash !== initialSpecHash) {
+      throw new TaskError(400, `recipe "${body.recipe}" changed since earlier partial render; cannot resume mixed outputs`);
+    }
+    const completed = new Map<number, { index: number; seed: number; blob: string; renderMs: number }>();
+    if (Array.isArray(prevResult?.images)) {
+      for (const img of prevResult.images) {
+        if (!img || typeof img.blob !== "string" || !this.blobs.has(img.blob)) continue;
+        let idx = typeof img.index === "number" && Number.isInteger(img.index) ? img.index : -1;
+        if (idx < 0 || idx >= n || expectedSeeds[idx] !== img.seed) {
+          idx = expectedSeeds.indexOf(img.seed);
+        }
+        if (idx >= 0 && idx < n && expectedSeeds[idx] === img.seed && !completed.has(idx)) {
+          completed.set(idx, { index: idx, seed: img.seed, blob: img.blob, renderMs: img.renderMs });
+        }
+      }
+    }
+
+    const orderedCheckpoint = () =>
+      [...completed.entries()]
+        .sort(([a], [b]) => a - b)
+        .map(([, img]) => img);
+    const finalImages = () =>
+      Array.from({ length: n }, (_, i) => {
+        const img = completed.get(i)!;
+        return { seed: img.seed, blob: img.blob, renderMs: img.renderMs };
+      });
 
     for (;;) {
-      let lease: Lease;
-      try {
-        r.handle = this.scheduler.enqueue({
-          key: `runtime:${entry.runtime}`,
-          groupKey: entry.id,
+      const pre = resolveLiveSd();
+      if (completed.size > 0 && pre.specHash !== initialSpecHash) {
+        throw new TaskError(400, `recipe "${body.recipe}" changed during execution; refusing to mix outputs`);
+      }
+
+      if (completed.size >= n) {
+        this.store.setTask(id, "committed", {
+          recipe: pre.entry.id,
+          width: body.width,
+          height: body.height,
+          sample: pre.sample,
+          images: finalImages(),
+        });
+        this.log("task.committed", { task: id, kind: "sd", recipe: pre.entry.id, images: n });
+        return;
+      }
+      const priorAttempts = this.store.task(id)?.attempt ?? 0;
+      if (priorAttempts >= this.maxAttempts) {
+        throw new Error(`attempts exhausted (${this.maxAttempts})`);
+      }
+
+      const lease = await this.acquireLease(
+        id,
+        {
+          key: `runtime:${pre.entry.runtime}`,
+          groupKey: pre.entry.id,
           cls,
           jobId: id,
           sessionId: body.sessionId,
           client,
-          label: body.label ?? `sd ${entry.id}`,
-        });
-        lease = await r.handle.granted;
-      } catch (err) {
-        if (this.stopping) return;
-        throw err;
-      }
-      const attempt = this.store.beginAttempt(id);
+          label: body.label ?? `sd ${pre.entry.id}`,
+        },
+        r,
+        waitDeadline,
+      );
+      if (!lease) return;
+
+      let released = false;
+      const releaseOnce = (opts?: Parameters<Lease["release"]>[0]) => {
+        if (released) return;
+        released = true;
+        lease.release(opts);
+      };
+      let attemptBegan = false;
+      let attempt = 0;
       try {
-        if (attempt > this.maxAttempts) throw new Error(`attempts exhausted (${this.maxAttempts})`);
+        // Re-validate live recipe, runtime, availability, and LoRA selections inside the protected
+        // block so any reload change releases the lane cleanly without submitting a render.
+        const live = resolveLiveSd();
+        if (live.entry.runtime !== pre.entry.runtime) {
+          throw new TaskError(400, `recipe "${body.recipe}" moved to runtime "${live.entry.runtime}" during reload`);
+        }
+        if (completed.size > 0 && live.specHash !== initialSpecHash) {
+          throw new TaskError(400, `recipe "${body.recipe}" changed during reload; refusing to mix outputs`);
+        }
+
+        attempt = this.store.beginAttempt(id);
+        attemptBegan = true;
+
         const sd = new SdClient(lease.instance!.baseUrl);
         const refs = (body.references ?? []).map((sha) => this.blobs.read(sha).toString("base64"));
         const initB64 = body.initImage ? this.blobs.read(body.initImage).toString("base64") : undefined;
-        const images: { seed: number; blob: string; renderMs: number }[] = [];
 
         for (let i = 0; i < n; i++) {
+          if (completed.has(i)) continue;
           if (r.cancelled) throw new Error("cancelled");
-          const seed = (baseSeed + i) % 2 ** 32;
+          if (this.stopping) {
+            this.store.revertAttempt(id);
+            attemptBegan = false;
+            releaseOnce();
+            return;
+          }
+          const seed = expectedSeeds[i]!;
           const t0 = Date.now();
           const job0 = await sd.submit({
             prompt: body.prompt,
@@ -436,63 +656,114 @@ export class Tasks {
             seed,
             batch_count: 1,
             output_format: "png",
-            sample_params: sample,
+            sample_params: live.sample,
             ...(initB64 ? { init_image: initB64, ...(body.strength !== undefined ? { strength: body.strength } : {}) } : {}),
             ...(refs.length ? { ref_images: refs } : {}),
-            model: { recipe: entry.sdRecipe, models: entry.models },
-            ...(body.lora?.length ? { lora: body.lora.map((l) => ({ path: sdLoraPath(entry, l.id), multiplier: l.strength })) } : {}),
+            model: { recipe: live.entry.sdRecipe, models: live.entry.models },
+            ...(live.lora?.length ? { lora: live.lora.map((l) => ({ path: sdLoraPath(live.entry, l.id), multiplier: l.strength })) } : {}),
           });
           r.sdJobs.set(job0.id, sd);
-          const timeout = Math.min(body.deadlineMs ?? rt.renderTimeoutMs, rt.renderTimeoutMs);
+          const timeout = Math.min(body.deadlineMs ?? live.rt.renderTimeoutMs, live.rt.renderTimeoutMs);
           const job = await sd.wait(job0.id, Date.now() + timeout, Math.min(15_000, timeout)).finally(() => r.sdJobs.delete(job0.id));
+          if (this.stopping) {
+            this.store.revertAttempt(id);
+            attemptBegan = false;
+            releaseOnce();
+            return;
+          }
           if (job.status === "cancelled" || r.cancelled) throw new Error("cancelled");
           if (job.status !== "completed" || !job.result?.images?.[0]) throw new Error(job.error?.message ?? `render ${job.status}`);
           // Publish raw PNG blob directly without redundant decode/re-encode
           const pngBytes = Buffer.from(job.result.images[0].b64_json, "base64");
           const blob = this.blobs.put(pngBytes);
-          images.push({ seed, blob, renderMs: Date.now() - t0 });
+          completed.set(i, { index: i, seed, blob, renderMs: Date.now() - t0 });
+          // Checkpoint partial progress keyed by index so retries/restarts render only missing seeds.
+          if (completed.size < n) {
+            this.store.setTask(id, "running", {
+              specHash: live.specHash,
+              recipe: live.entry.id,
+              width: body.width,
+              height: body.height,
+              sample: live.sample,
+              images: orderedCheckpoint(),
+            });
+          }
         }
 
         // Persist completion BEFORE releasing the engine lease (replay-safe invariant)
-        this.store.setTask(id, "committed", { recipe: entry.id, width: body.width, height: body.height, sample, images });
-        lease.release();
-        this.log("task.committed", { task: id, kind: "sd", recipe: entry.id, images: images.length });
+        this.store.setTask(id, "committed", {
+          recipe: live.entry.id,
+          width: body.width,
+          height: body.height,
+          sample: live.sample,
+          images: finalImages(),
+        });
+        releaseOnce();
+        this.log("task.committed", { task: id, kind: "sd", recipe: live.entry.id, images: n });
         return;
       } catch (err) {
-        lease.release(hungOf(err));
-        if (r.cancelled || this.stopping || attempt >= this.maxAttempts) throw err;
+        if (this.stopping) {
+          if (attemptBegan) this.store.revertAttempt(id);
+          releaseOnce();
+          return;
+        }
+        releaseOnce(attemptBegan ? hungOf(err) : undefined);
+        if (r.cancelled || !attemptBegan || !isRetryableSdError(err) || attempt >= this.maxAttempts) throw err;
         this.log("task.retry", { task: id, error: String((err as Error).message ?? err) });
+      } finally {
+        releaseOnce();
       }
     }
   }
 
   private async runCli(id: string, client: string, body: CliTaskBody, r: RunningTask) {
-    const entry = this.cfg.enabled[body.recipe] as EnabledCli;
+    const entry = this.cfg.enabled[body.recipe] as EnabledCli | undefined;
+    if (!entry || entry.adapter !== "cli") throw new TaskError(400, `cli recipe "${body.recipe}" is no longer enabled`);
     const cls: Cls = body.priority ?? "interactive";
-    let lease: Lease;
-    try {
-      r.handle = this.scheduler.enqueue({
+    const lease = await this.acquireLease(
+      id,
+      {
         key: `cli:${entry.id}`,
         cls,
         jobId: id,
         sessionId: body.sessionId,
         client,
         label: body.label ?? `cli ${entry.id}`,
-      });
-      lease = await r.handle.granted;
-    } catch (err) {
-      if (this.stopping) return;
-      throw err;
-    }
-    this.store.beginAttempt(id);
+      },
+      r,
+      Date.now() + 10 * 60_000,
+    );
+    if (!lease) return;
+    let released = false;
+    const releaseOnce = (opts?: Parameters<Lease["release"]>[0]) => {
+      if (released) return;
+      released = true;
+      lease.release(opts);
+    };
+    let attemptBegan = false;
     try {
-      const res = await this.engines.runCli(entry.id, body.inputs, r.ac.signal);
-      this.store.setTask(id, "committed", { recipe: entry.id, outputs: res.outputs, durationMs: res.durationMs });
-      lease.release();
-      this.log("task.committed", { task: id, kind: "cli", recipe: entry.id, durationMs: res.durationMs });
+      const liveEntry = this.cfg.enabled[body.recipe];
+      if (!liveEntry || liveEntry.adapter !== "cli") {
+        throw new TaskError(400, `cli recipe "${body.recipe}" was removed during reload`);
+      }
+      const why = this.unavailable.get(liveEntry.id);
+      if (why) throw new TaskError(503, `cli recipe "${liveEntry.id}" is unavailable: ${why}`);
+      this.store.beginAttempt(id);
+      attemptBegan = true;
+      const res = await this.engines.runCli(liveEntry.id, body.inputs, r.ac.signal);
+      this.store.setTask(id, "committed", { recipe: liveEntry.id, outputs: res.outputs, durationMs: res.durationMs });
+      releaseOnce();
+      this.log("task.committed", { task: id, kind: "cli", recipe: liveEntry.id, durationMs: res.durationMs });
     } catch (err) {
-      lease.release({ failed: true });
+      if (this.stopping) {
+        if (attemptBegan) this.store.revertAttempt(id);
+        releaseOnce();
+        return;
+      }
+      releaseOnce(attemptBegan ? { failed: true } : undefined);
       throw err;
+    } finally {
+      releaseOnce();
     }
   }
 }

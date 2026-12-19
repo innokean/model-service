@@ -495,4 +495,233 @@ describe("decideCluster (pure scheduler rule)", () => {
       { do: "unload-model", key: "runtime:aux", modelId: "lfm3", devices: ["gpu1"], reason: "pin released" },
     ]);
   });
+
+  it("claims sibling devices of a multi-device resident so two switches never contend in one tick (H1)", () => {
+    const bigResident = {
+      key: "llama:big",
+      sharing: "exclusive" as const,
+      memMiB: 0,
+      freeLanes: ["0"],
+      running: 0,
+      devices: ["gpu0", "gpu1"],
+      pinned: false,
+      idleSince: 0,
+    };
+    const view: ClusterView = {
+      devices: {
+        gpu0: dev("gpu0", { current: "llama:big", residents: [bigResident] }),
+        gpu1: dev("gpu1", { current: "llama:big", residents: [bigResident] }),
+      },
+      tasks: [
+        task("t0", { key: "llama:a", devices: ["gpu0"], cls: "chat", enqueuedAt: 1 }),
+        task("t1", { key: "llama:b", devices: ["gpu1"], cls: "chat", enqueuedAt: 2 }),
+      ],
+    };
+    const actions = decideCluster(view, 100, policy);
+    const switches = actions.filter((a) => a.do === "switch");
+    assert.equal(switches.length, 1, "only one switch may touch the multi-device resident per tick");
+    assert.deepEqual(switches[0], { do: "switch", key: "llama:a", devices: ["gpu0"], reason: "chat request" });
+
+    // If the multi-device resident is still running on sibling gpu1, switching gpu0 waits on both devices.
+    const busyView: ClusterView = {
+      devices: {
+        gpu0: dev("gpu0", { current: "llama:big", running: 0, residents: [bigResident] }),
+        gpu1: dev("gpu1", { current: "llama:big", running: 1, residents: [{ ...bigResident, running: 1 }] }),
+      },
+      tasks: [task("t0", { key: "llama:a", devices: ["gpu0"], cls: "chat", enqueuedAt: 1 })],
+    };
+    const busyActions = decideCluster(busyView, 100, policy);
+    assert.equal(busyActions.length, 1);
+    assert.equal(busyActions[0]!.do, "wait");
+    assert.deepEqual([...busyActions[0]!.devices].sort(), ["gpu0", "gpu1"]);
+  });
+
+  it("enforces maxStreak fairness across recipe groups on the same resident runtime (M6)", () => {
+    const baseView = (started: number): ClusterView => ({
+      devices: {
+        gpu0: dev("gpu0", {
+          current: "runtime:sd",
+          currentGroup: "recipe-a",
+          groupSwitchOrdinal: 2,
+          started,
+          switchOrdinal: 0,
+        }),
+      },
+      tasks: [
+        task("b1", { key: "runtime:sd", devices: ["gpu0"], groupKey: "recipe-b", jobId: "job-b", cls: "batch", enqueuedAt: 1, readyOrdinal: 2 }),
+        task("a1", { key: "runtime:sd", devices: ["gpu0"], groupKey: "recipe-a", jobId: "job-a", cls: "batch", enqueuedAt: 5, readyOrdinal: 5 }),
+      ],
+    });
+    // Before maxStreak.batch (3), currentGroup ("recipe-a") stays first (4 - 2 = 2 < 3).
+    assert.deepEqual(decideCluster(baseView(4), 100, policy), [
+      { do: "run", key: "runtime:sd", devices: ["gpu0"], ids: ["a1"], groupKey: "recipe-a" },
+    ]);
+    // Once started - max(readyOrdinal, groupSwitchOrdinal) >= maxStreak.batch (5 - 2 = 3 >= 3), yield to recipe-b.
+    assert.deepEqual(decideCluster(baseView(5), 100, policy), [
+      { do: "run", key: "runtime:sd", devices: ["gpu0"], ids: ["b1"], groupKey: "recipe-b" },
+    ]);
+  });
+
+  it("blocks prewarm and eager hints from evicting a pinned resident and checks budget siblings on idle unload", () => {
+    const pinnedRes = {
+      key: "llama:pinned",
+      sharing: "exclusive" as const,
+      memMiB: 0,
+      freeLanes: ["0"],
+      running: 0,
+      devices: ["gpu0"],
+      pinned: true,
+      idleSince: 0,
+    };
+    const hintView: ClusterView = {
+      devices: {
+        gpu0: dev("gpu0", {
+          current: "llama:pinned",
+          residents: [pinnedRes],
+          prewarm: { key: "runtime:sd", devices: ["gpu0"], cls: "interactive", setAt: 90 },
+          eager: { key: "llama:other", devices: ["gpu0"], cls: "chat" },
+        }),
+      },
+      tasks: [],
+    };
+    assert.deepEqual(decideCluster(hintView, 100, policy), []);
+
+    // Mixed-device engine spanning exclusive gpu0 (idleUnloadMs > 0) and budgeted gpu1 (idleUnloadMs = 0)
+    // must NOT be unloaded because not all claimed devices opted in to idleUnloadMs.
+    const mixedRes = {
+      key: "http:strata",
+      sharing: "exclusive" as const,
+      memMiB: 0,
+      freeLanes: ["0"],
+      running: 0,
+      devices: ["gpu0", "gpu1"],
+      pinned: false,
+      idleSince: 0,
+    };
+    const mixedView: ClusterView = {
+      devices: {
+        gpu0: dev("gpu0", { current: "http:strata", idleUnloadMs: 1000, idleSince: 0, residents: [mixedRes] }),
+        gpu1: dev("gpu1", { sharing: "budget", capacityMiB: 8000, current: "http:strata", idleUnloadMs: 0, idleSince: 0, residents: [{ ...mixedRes, sharing: "budget", memMiB: 2000 }] }),
+      },
+      tasks: [],
+    };
+    assert.deepEqual(decideCluster(mixedView, 5000, policy), []);
+  });
+
+  it("allows exclusive switch when an unrelated co-resident on a budgeted sibling device is pinned", () => {
+    const strataGpu0 = {
+      key: "llama:strata",
+      sharing: "exclusive" as const,
+      memMiB: 0,
+      freeLanes: ["0"],
+      running: 0,
+      devices: ["gpu0", "gpu1"],
+      pinned: false,
+      idleSince: 0,
+    };
+    const strataGpu1 = { ...strataGpu0, sharing: "budget" as const, memMiB: 2500 };
+    const auxPinned = {
+      key: "runtime:aux",
+      sharing: "budget" as const,
+      memMiB: 512,
+      freeLanes: ["lfm3"],
+      running: 0,
+      devices: ["gpu1"],
+      pinned: false,
+      idleSince: 0,
+      subModels: [{ id: "lfm3", memMiB: 4200, running: 0, pinned: true, idleSince: 0 }],
+    };
+    const sdTask: TaskView = {
+      id: "sd-1",
+      key: "runtime:sd-main",
+      devices: ["gpu0"],
+      cls: "interactive",
+      lane: "0",
+      state: "ready",
+      remote: false,
+      enqueuedAt: 10,
+      readyOrdinal: 1,
+    };
+    const gpu1OtherTask: TaskView = {
+      id: "gpu1-other",
+      key: "http:sidecar",
+      devices: ["gpu1"],
+      claims: [{ device: "gpu1", sharing: "budget", memMiB: 1000 }],
+      cls: "interactive",
+      lane: "0",
+      state: "ready",
+      remote: false,
+      enqueuedAt: 20,
+      readyOrdinal: 2,
+    };
+
+    const view: ClusterView = {
+      devices: {
+        gpu0: dev("gpu0", { current: "llama:strata", residents: [strataGpu0] }),
+        gpu1: dev("gpu1", {
+          sharing: "budget",
+          capacityMiB: 15_500,
+          current: "runtime:aux",
+          residents: [strataGpu1, auxPinned],
+          pinDescriptions: ["lfm3 (4200 MiB, static pin)"],
+        }),
+      },
+      tasks: [sdTask, gpu1OtherTask],
+    };
+    const actions = decideCluster(view, 100, policy);
+    assert.ok(
+      actions.some((a) => a.do === "switch" && a.key === "runtime:sd-main" && a.devices.length === 1 && a.devices[0] === "gpu0"),
+      `expected switch to runtime:sd-main on gpu0, got ${JSON.stringify(actions)}`,
+    );
+    assert.equal(
+      actions.some((a) => (a.do === "stop" || a.do === "unload-model") && a.key === "runtime:aux"),
+      false,
+      "must not stop or unload unrelated pinned runtime:aux",
+    );
+    assert.equal(
+      actions.some((a) => (a.do === "start" || a.do === "switch") && a.devices.includes("gpu1")),
+      false,
+      "must lock gpu1 against conflicting transitions in the same tick",
+    );
+
+    // Negative control: pinning the actual victim (strata) must reject demand and suppress prewarm.
+    const pinnedStrataView: ClusterView = {
+      devices: {
+        gpu0: dev("gpu0", {
+          current: "llama:strata",
+          residents: [{ ...strataGpu0, pinned: true }],
+          pinDescriptions: ["strata (dynamic pin)"],
+        }),
+        gpu1: dev("gpu1", {
+          sharing: "budget",
+          capacityMiB: 15_500,
+          current: "runtime:aux",
+          residents: [{ ...strataGpu1, pinned: true }, auxPinned],
+          pinDescriptions: ["strata (dynamic pin)", "lfm3 (4200 MiB, static pin)"],
+        }),
+      },
+      tasks: [sdTask],
+    };
+    const rejectActions = decideCluster(pinnedStrataView, 100, policy);
+    assert.equal(rejectActions.length, 1);
+    assert.equal(rejectActions[0]!.do, "reject");
+
+    const prewarmView: ClusterView = {
+      devices: {
+        gpu0: dev("gpu0", {
+          current: "llama:strata",
+          residents: [{ ...strataGpu0, pinned: true }],
+          prewarm: { key: "runtime:sd-main", devices: ["gpu0"], cls: "interactive", setAt: 90 },
+        }),
+        gpu1: dev("gpu1", {
+          sharing: "budget",
+          capacityMiB: 15_500,
+          current: "runtime:aux",
+          residents: [{ ...strataGpu1, pinned: true }, auxPinned],
+        }),
+      },
+      tasks: [],
+    };
+    assert.deepEqual(decideCluster(prewarmView, 100, policy), []);
+  });
 });

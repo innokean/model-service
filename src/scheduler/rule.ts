@@ -94,6 +94,8 @@ export interface DeviceView {
   current: string | null;
   /** Last groupKey served by `current` (for sd recipe grouping). */
   currentGroup: string | null;
+  /** `started` when `currentGroup` last changed (for recipe-group maxStreak fairness). */
+  groupSwitchOrdinal?: number;
   /** Free lanes of `current` (meaningful when `current !== null`). */
   freeLanes: string[];
   /** Number of running tasks currently holding this device. */
@@ -224,16 +226,35 @@ function claimAll(devices: string[], set: Set<string>) {
  * Idle-unload deadline for an exclusive resident on `dv`: every device it spans must opt in with
  * `idleUnloadMs`, be unclaimed, available, and idle; the deadline is the latest device's.
  */
-function exclusiveIdleUnload(view: ClusterView, dv: DeviceView, claimed: Set<string>): { devices: string[]; until: number } | null {
+function exclusiveIdleUnload(
+  view: ClusterView,
+  dv: DeviceView,
+  claimed: Set<string>,
+  runTouched: Set<string>,
+): { devices: string[]; until: number } | null {
   if (dv.current === null || dv.idleUnloadMs <= 0) return null;
-  const devices = Object.values(view.devices).filter((d) => d.sharing !== "budget" && d.current === dv.current);
-  if (!devices.length) return null;
-  let until = 0;
-  for (const d of devices) {
-    if (d.idleUnloadMs <= 0 || !d.available || d.transitioning || d.running > 0 || claimed.has(d.id)) return null;
-    until = Math.max(until, d.idleSince + d.idleUnloadMs);
+  const devSet = new Set<string>();
+  const sole = deviceResidents(dv)[0];
+  for (const id of sole?.devices ?? []) devSet.add(id);
+  for (const d of Object.values(view.devices)) {
+    if (d.current === dv.current || deviceResidents(d).some((r) => r.key === dv.current)) {
+      devSet.add(d.id);
+    }
   }
-  return { devices: devices.map((d) => d.id), until };
+  const devIds = [...devSet];
+  if (!devIds.length) return null;
+  let until = 0;
+  for (const id of devIds) {
+    const d = view.devices[id];
+    if (!d || d.idleUnloadMs <= 0 || !d.available || d.transitioning || d.running > 0 || claimed.has(d.id) || runTouched.has(d.id)) {
+      return null;
+    }
+    const r = deviceResidents(d).find((x) => x.key === dv.current);
+    if (r && (isResidentPinned(r) || r.running > 0)) return null;
+    const idleSince = r ? r.idleSince : d.idleSince;
+    until = Math.max(until, idleSince + d.idleUnloadMs);
+  }
+  return { devices: devIds, until };
 }
 
 export function decideCluster(view: ClusterView, now: number, k: SchedulerPolicy): Action[] {
@@ -253,10 +274,69 @@ export function decideCluster(view: ClusterView, now: number, k: SchedulerPolicy
     actions.push({ do: "reject", id: t.id, devices: t.devices, reason });
   };
 
+  /**
+   * Compute eviction victims and locked devices for an exclusive switch of `devices` to `key`,
+   * matching `DevicePool.switchTo`:
+   * - Victims are residents currently on any target device (`devices`) whose key !== `key`.
+   * - Locked devices are `devices` union every sibling device spanned by those victims.
+   * - Pin conflicts are checked only on those victims (across every device each victim spans),
+   *   never on unrelated co-residents sharing a budgeted sibling device.
+   */
+  const exclusiveSwitchPlan = (key: string, devices: string[]) => {
+    const victims = new Map<string, { key: string; devices: Set<string> }>();
+    const locked = new Set<string>(devices);
+    for (const d of devices) {
+      const dv = view.devices[d];
+      if (!dv) continue;
+      for (const r of deviceResidents(dv)) {
+        if (r.key === key) continue;
+        let v = victims.get(r.key);
+        if (!v) {
+          v = { key: r.key, devices: new Set<string>() };
+          victims.set(r.key, v);
+        }
+        v.devices.add(d);
+        for (const sibling of r.devices) {
+          v.devices.add(sibling);
+          locked.add(sibling);
+        }
+      }
+    }
+    let pinnedVictim: { key: string; device: string; pins: string[] } | null = null;
+    for (const v of victims.values()) {
+      for (const d of v.devices) {
+        const dv = view.devices[d];
+        if (!dv) continue;
+        const r = deviceResidents(dv).find((x) => x.key === v.key);
+        if (r && isResidentPinned(r)) {
+          pinnedVictim = {
+            key: v.key,
+            device: d,
+            pins: dv.pinDescriptions?.length ? dv.pinDescriptions : [v.key],
+          };
+          break;
+        }
+      }
+      if (pinnedVictim) break;
+    }
+    const victimRunning = [...victims.values()].some((v) =>
+      [...v.devices].some((d) => {
+        const dv = view.devices[d];
+        if (!dv) return false;
+        const r = deviceResidents(dv).find((x) => x.key === v.key);
+        return (r?.running ?? 0) > 0;
+      }),
+    );
+    return { locked: [...locked], pinnedVictim, victimRunning };
+  };
+
   const emitExclusiveSwitch = (key: string, devices: string[], reason: string) => {
-    claimAll(devices, claimed);
-    if (anyTransitioning(view, devices) || anyRunning(view, devices)) {
-      actions.push({ do: "wait", devices, until: null, reason: `draining for ${key}: ${reason}` });
+    const plan = exclusiveSwitchPlan(key, devices);
+    if (touchesAny(plan.locked, claimed) || touchesAny(plan.locked, runTouched)) return;
+    if (plan.pinnedVictim) return;
+    claimAll(plan.locked, claimed);
+    if (anyTransitioning(view, plan.locked) || anyRunning(view, devices) || plan.victimRunning) {
+      actions.push({ do: "wait", devices: plan.locked, until: null, reason: `draining for ${key}: ${reason}` });
     } else {
       actions.push({ do: "switch", key, devices, reason });
     }
@@ -272,16 +352,16 @@ export function decideCluster(view: ClusterView, now: number, k: SchedulerPolicy
     if (rejected.has(t.id)) return;
     if (touchesAny(t.devices, claimed) || touchesAny(t.devices, runTouched)) return;
 
-    // Fast path: pure exclusive devices (exact existing behavior, plus dynamic pin protection).
+    // Fast path: pure exclusive devices (exact existing behavior, plus victim-scoped pin protection).
     if (!anyBudgetDevice(view, t.devices)) {
-      for (const devId of t.devices) {
-        const dv = view.devices[devId]!;
-        const pinnedOther = deviceResidents(dv).find((r) => r.key !== t.key && isResidentPinned(r));
-        if (pinnedOther) {
-          const pins = dv.pinDescriptions?.length ? dv.pinDescriptions.join(", ") : pinnedOther.key;
-          emitReject(t, `${devId} is held by pinned ${pinnedOther.key}; active pins: ${pins}`);
-          return;
-        }
+      const plan = exclusiveSwitchPlan(t.key, t.devices);
+      if (touchesAny(plan.locked, claimed) || touchesAny(plan.locked, runTouched)) return;
+      if (plan.pinnedVictim) {
+        emitReject(
+          t,
+          `${plan.pinnedVictim.device} is held by pinned ${plan.pinnedVictim.key}; active pins: ${plan.pinnedVictim.pins.join(", ")}`,
+        );
+        return;
       }
       emitExclusiveSwitch(t.key, t.devices, reason);
       return;
@@ -296,6 +376,7 @@ export function decideCluster(view: ClusterView, now: number, k: SchedulerPolicy
     const stopEngines = new Map<string, string[]>(); // key -> devices
     const unloadSubModels: { key: string; modelId: string; devices: string[] }[] = [];
     const drainDevices = new Set<string>(t.devices);
+    const startAffected = new Set<string>(t.devices);
     let needDrain = false;
 
     for (const devId of t.devices) {
@@ -330,6 +411,7 @@ export function decideCluster(view: ClusterView, now: number, k: SchedulerPolicy
             emitReject(t, `${devId} is held by pinned ${pinnedOther.key}; active pins: ${pins}`);
             return;
           }
+          for (const r of others) for (const d of r.devices) startAffected.add(d);
           if (dv.running > 0 || others.some((r) => residentBusy(view, r))) {
             needDrain = true;
             for (const r of others) for (const d of r.devices) drainDevices.add(d);
@@ -492,7 +574,14 @@ export function decideCluster(view: ClusterView, now: number, k: SchedulerPolicy
       return;
     }
 
-    claimAll(t.devices, claimed);
+    const affectedStart = [...startAffected];
+    if (touchesAny(affectedStart, claimed) || touchesAny(affectedStart, runTouched)) return;
+    if (anyTransitioning(view, affectedStart)) {
+      claimAll(affectedStart, claimed);
+      actions.push({ do: "wait", devices: affectedStart, until: null, reason: `draining for ${t.key}: ${reason}` });
+      return;
+    }
+    claimAll(affectedStart, claimed);
     if (!isEngineResident(view, t.key, t.devices)) {
       actions.push({ do: "start", key: t.key, devices: t.devices, reason });
     } else if (t.subModel) {
@@ -575,15 +664,33 @@ export function decideCluster(view: ClusterView, now: number, k: SchedulerPolicy
       continue;
     }
 
-    // 2d. Grant ready tasks on free lanes! Keep equal-class tasks matching currentGroup together.
+    // 2d. Grant ready tasks on free lanes! Keep equal-class tasks matching currentGroup together
+    // until drained or starved by maxStreak.
     const firstDv = view.devices[g.devices[0]!]!;
     const curGroup = firstDv.currentGroup;
+    const maxGroupSwitchOrd = Math.max(
+      ...g.devices.map((d) => view.devices[d]!.groupSwitchOrdinal ?? view.devices[d]!.switchOrdinal),
+    );
+    const groupStarved =
+      !!curGroup &&
+      best.cls !== "chat" &&
+      g.tasks.some(
+        (t) =>
+          t.cls === best.cls &&
+          t.groupKey !== curGroup &&
+          maxStarted - Math.max(t.readyOrdinal, maxGroupSwitchOrd) >= k.maxStreak[t.cls as "interactive" | "batch"],
+      );
     const ordered = [...g.tasks].sort((a, b) => {
       const c = CLASS_RANK[a.cls] - CLASS_RANK[b.cls];
       if (c !== 0) return c;
       if (curGroup && a.groupKey !== b.groupKey) {
-        if (a.groupKey === curGroup) return -1;
-        if (b.groupKey === curGroup) return 1;
+        if (groupStarved) {
+          if (a.groupKey === curGroup) return 1;
+          if (b.groupKey === curGroup) return -1;
+        } else {
+          if (a.groupKey === curGroup) return -1;
+          if (b.groupKey === curGroup) return 1;
+        }
       }
       return a.enqueuedAt - b.enqueuedAt;
     });
@@ -806,7 +913,7 @@ export function decideCluster(view: ClusterView, now: number, k: SchedulerPolicy
       actions.push({ do: "unload", key: soleRes.key, devices: soleRes.devices, reason: "pin released" });
       continue;
     }
-    const unload = soleRes && isResidentPinned(soleRes) ? null : exclusiveIdleUnload(view, dv, claimed);
+    const unload = soleRes && isResidentPinned(soleRes) ? null : exclusiveIdleUnload(view, dv, claimed, runTouched);
     if (unload && now >= unload.until) {
       claimAll(unload.devices, claimed);
       actions.push({ do: "unload", key: dv.current!, devices: unload.devices, reason: "idle unload" });

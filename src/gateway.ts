@@ -11,30 +11,15 @@ import {
 } from "./config/loader.ts";
 import type { Cls, EnabledHttp, EnabledLlama, EnabledLlamaRouterModel, ResolvedConfig } from "./config/types.ts";
 import { clientForRouter } from "./engines/llama-router.ts";
+import { writeDrained } from "./http-util.ts";
 import type { Log } from "./log.ts";
 import { normalizeChat } from "./normalize.ts";
-import { RejectedError, type Lease, type Scheduler } from "./scheduler/index.ts";
+import { RejectedError, type Scheduler } from "./scheduler/index.ts";
+import { withLease } from "./scheduler/lease.ts";
+
+export { writeDrained };
 
 type Json = Record<string, unknown>;
-
-/** Write a chunk waiting for drain; returns false if the client stops reading within `ms` or closes. */
-export async function writeDrained(res: ServerResponse, chunk: Uint8Array | string, ms: number): Promise<boolean> {
-  if (res.destroyed) return false;
-  if (res.write(chunk)) return true;
-  return new Promise((resolve) => {
-    const done = (ok: boolean) => {
-      clearTimeout(t);
-      res.off("drain", onDrain);
-      res.off("close", onClose);
-      resolve(ok);
-    };
-    const onDrain = () => done(true);
-    const onClose = () => done(false);
-    const t = setTimeout(() => done(false), ms);
-    res.on("drain", onDrain);
-    res.on("close", onClose);
-  });
-}
 
 /** Scheduler grouping for router models that are swapped in and out of a shared runtime. */
 function swapGroup(entry: EnabledLlama | EnabledLlamaRouterModel | EnabledHttp): { groupKey?: string } {
@@ -324,13 +309,12 @@ export class Gateway {
       return send(503, openAiError(503, `model "${publicId}" is unavailable: ${this.unavailable.get(entry.id)}`));
     }
 
-    // Adapters: clients name them by recipe id; llama-server wants `[{ id: <position>, scale }]`
-    // over every adapter loaded via --lora-scaled. Unlisted adapters stay at scale 0.
-    if (body.lora !== undefined && entry.adapter !== "http") {
+    // Validate adapters upfront for immediate 400s, but keep named selections until grant so an
+    // online reload that reorders or edits the adapter catalogue cannot bind the wrong index.
+    const rawLora = body.lora;
+    if (rawLora !== undefined && entry.adapter !== "http") {
       try {
-        const picked = validateLoraSelection(entry, body.lora, this.unavailable);
-        if (picked) body = { ...body, lora: picked.map((l) => ({ id: loraIndex(entry.loras, l.id), scale: l.strength })) };
-        else delete body.lora;
+        validateLoraSelection(entry, rawLora, this.unavailable);
       } catch (e) {
         if (e instanceof LoraRequestError) return send(400, openAiError(400, e.message));
         throw e;
@@ -358,203 +342,246 @@ export class Gateway {
     }
 
     const stream = body.stream === true;
-    let handle;
+    let sse = false;
+    const startSse = () => {
+      if (sse) return;
+      sse = true;
+      res.writeHead(200, { "Content-Type": "text/event-stream", "Cache-Control": "no-cache", Connection: "keep-alive" });
+    };
+    const fail = (status: number, message: string, extra: Json = {}, hdrs: Record<string, string> = {}) => {
+      if (res.writableEnded || res.destroyed) return;
+      if (!sse) return send(status, openAiError(status, message, extra), hdrs);
+      res.write(`data: ${JSON.stringify(openAiError(status, message, extra))}\n\n`);
+      res.end();
+    };
+
     try {
-      handle = this.scheduler.enqueue({
-        key: engineKey,
-        ...(entry.adapter === "llama-router-model" ? { modelId: entry.id } : {}),
-        cls,
-        lane,
-        client,
-        label: `chat ${publicId} slot ${lane}`,
-        ...swapGroup(entry),
-      });
+      await withLease(
+        this.scheduler,
+        {
+          key: engineKey,
+          ...(entry.adapter === "llama-router-model" ? { modelId: entry.id } : {}),
+          cls,
+          lane,
+          client,
+          label: `chat ${publicId} slot ${lane}`,
+          ...swapGroup(entry),
+        },
+        res,
+        {
+          onAdmitted: () => this.resolvePrewarmHeader(req.headers, client),
+          ...(stream
+            ? {
+                keepAlive: {
+                  ms: this.keepAliveMs,
+                  onTick: () => {
+                    startSse();
+                    res.write(": waiting for device\n\n");
+                  },
+                },
+              }
+            : {}),
+        },
+        async (ctx) => {
+          const inst = ctx.lease.instance!;
+          inst.onRequest?.(lane);
+
+          // Re-resolve the binding against the live config generation after grant so an online
+          // reload while queued cannot send stale adapter indices, defaults, or removed bindings.
+          const liveEntryId = this.cfg.endpoints.openai.chat[publicId];
+          const liveEntry = liveEntryId
+            ? (this.cfg.enabled[liveEntryId] as EnabledLlama | EnabledLlamaRouterModel | EnabledHttp | undefined)
+            : undefined;
+          const liveKey =
+            liveEntry?.adapter === "llama"
+              ? `llama:${liveEntry.id}`
+              : liveEntry?.adapter === "llama-router-model"
+                ? `runtime:${liveEntry.runtime}`
+                : liveEntry?.adapter === "http"
+                  ? `http:${liveEntry.id}`
+                  : null;
+          if (
+            !liveEntry ||
+            liveEntry.adapter !== entry.adapter ||
+            liveKey !== engineKey ||
+            (liveEntry.adapter === "llama-router-model" && liveEntry.id !== entry.id) ||
+            this.unavailable.has(liveEntry.id)
+          ) {
+            ctx.release();
+            return fail(
+              503,
+              `model "${publicId}" changed or became unavailable during reload; retry`,
+              { retryAfterMs: 1000 },
+              { "Retry-After": "1" },
+            );
+          }
+
+          let reqBody = body;
+          if (rawLora !== undefined && liveEntry.adapter !== "http") {
+            try {
+              const picked = validateLoraSelection(liveEntry, rawLora, this.unavailable);
+              if (picked) {
+                reqBody = { ...body, lora: picked.map((l) => ({ id: loraIndex(liveEntry.loras, l.id), scale: l.strength })) };
+              } else {
+                const { lora: _drop, ...rest } = body;
+                reqBody = rest;
+              }
+            } catch (e) {
+              ctx.release();
+              if (e instanceof LoraRequestError) {
+                return fail(503, `adapter selection for "${publicId}" changed during reload (${e.message}); retry`, { retryAfterMs: 1000 }, { "Retry-After": "1" });
+              }
+              throw e;
+            }
+          }
+
+          let payload: Json;
+          if (liveEntry.adapter === "llama") {
+            const norm = normalizeChat(reqBody, liveEntry, lane);
+            payload = norm.payload;
+            if (norm.changes.length) this.log("gateway.normalized", { model: publicId, changes: norm.changes });
+          } else if (liveEntry.adapter === "llama-router-model") {
+            payload = { ...reqBody, model: liveEntry.id };
+          } else {
+            payload = { ...reqBody };
+          }
+          // llama-server sends nothing until a non-streaming answer is complete, so the stall watchdog
+          // only works on a token stream: ask llama/router engines to stream and rebuild the JSON answer
+          // for non-streaming clients. Plain http entries are passed through untouched.
+          const aggregate = !stream && liveEntry.adapter !== "http" ? new ChatAggregate() : null;
+          if (aggregate) {
+            payload = { ...payload, stream: true, stream_options: { ...(payload.stream_options as Json | undefined), include_usage: true } };
+          }
+
+          const t0 = Date.now();
+          let finishReason: string | null = null;
+          let timings: Json | undefined;
+          let clientSlow = false;
+          try {
+            if (liveEntry.adapter === "llama-router-model") {
+              await clientForRouter(this.cfg, inst).ensure(liveEntry.id, { manageSwap: !isBudgetedRuntime(this.cfg, liveEntry.runtime) });
+            }
+            ctx.armDeadline(
+              this.cfg.policy.timeouts.chatDeadlineMs,
+              `no answer within chat deadline of ${this.cfg.policy.timeouts.chatDeadlineMs} ms`,
+            );
+            const touchStall = () => {
+              if (stream || aggregate) {
+                ctx.touchStall(
+                  this.cfg.policy.timeouts.chatStallMs,
+                  `nothing from engine for ${this.cfg.policy.timeouts.chatStallMs} ms`,
+                );
+              }
+            };
+            touchStall();
+
+            const upstream = await fetch(`${inst.baseUrl}/v1/chat/completions`, {
+              method: "POST",
+              headers: { ...inst.headers, "Content-Type": "application/json" },
+              body: JSON.stringify(payload),
+              signal: ctx.signal,
+            });
+            if (!upstream.ok) {
+              const text = await upstream.text();
+              ctx.release();
+              let json: Json;
+              try {
+                json = JSON.parse(text) as Json;
+              } catch {
+                json = openAiError(upstream.status, text.slice(0, 500));
+              }
+              if (!sse) return send(upstream.status, json);
+              res.write(`data: ${JSON.stringify(json)}\n\n`);
+              return void res.end();
+            }
+            if (!stream && !aggregate) {
+              const json = (await upstream.json()) as Json;
+              json.model = publicId;
+              finishReason = ((json.choices as Json[] | undefined)?.[0]?.finish_reason as string | undefined) ?? null;
+              timings = json.timings as Json | undefined;
+              ctx.release({ chat: cls === "chat" ? { toolCalls: finishReason === "tool_calls" } : undefined });
+              return send(200, json);
+            }
+            if (!aggregate) startSse();
+            const reader = upstream.body!.getReader();
+            const decoder = new TextDecoder();
+            let buf = "";
+            const forward = async (line: string) => {
+              if (aggregate) return aggregate.add(line);
+              // Pause engine stall timer while waiting on downstream client drain so a slow client
+              // does not falsely mark a healthy engine as hung.
+              ctx.pauseStall();
+              const ok = await writeDrained(
+                res,
+                this.rewriteLine(line, publicId, (r) => (finishReason = r), (t) => (timings = t)) + "\n",
+                this.cfg.policy.timeouts.chatStallMs,
+              );
+              if (!ok) {
+                clientSlow = true;
+                await reader.cancel().catch(() => {});
+                if (!res.destroyed && !res.writableEnded) res.destroy();
+                throw new Error("the client stopped reading");
+              }
+              touchStall();
+            };
+            for (;;) {
+              const { done, value } = await reader.read();
+              if (done) break;
+              touchStall();
+              buf += decoder.decode(value, { stream: true });
+              let start = 0;
+              let nl: number;
+              while ((nl = buf.indexOf("\n", start)) >= 0) {
+                const line = buf.slice(start, nl);
+                start = nl + 1;
+                await forward(line);
+              }
+              if (start > 0) buf = buf.slice(start);
+            }
+            if (buf) await forward(buf);
+            if (aggregate) {
+              finishReason = aggregate.finishReason();
+              timings = aggregate.timings;
+            }
+            ctx.release({ chat: cls === "chat" ? { toolCalls: finishReason === "tool_calls" } : undefined });
+            if (!aggregate) return void res.end();
+            if (aggregate.error) {
+              const err = aggregate.error.error as Json | undefined;
+              const status = typeof err?.code === "number" ? err.code : 500;
+              return send(status, aggregate.error);
+            }
+            send(200, aggregate.toJson(publicId));
+          } catch (e) {
+            const modelOpt = liveEntry.adapter === "llama-router-model" ? { model: liveEntry.id } : {};
+            ctx.release(!clientSlow && ctx.hung ? { failed: true, hung: ctx.hung, ...modelOpt } : { failed: true });
+            if (!ctx.closed && !clientSlow) {
+              fail(503, ctx.hung ? `the engine stopped answering (${ctx.hung}); it is being restarted` : `the engine failed during the request: ${(e as Error).message}`);
+            }
+          } finally {
+            this.log("gateway.chat", {
+              model: publicId,
+              client,
+              session,
+              lane,
+              cls,
+              stream,
+              finishReason,
+              ms: Date.now() - t0,
+              ...(timings ? { cacheN: timings.cache_n, promptN: timings.prompt_n, predictedN: timings.predicted_n } : {}),
+            });
+          }
+        },
+      );
     } catch (e) {
       const r = e as RejectedError;
+      const status = r.status && r.status !== 499 ? r.status : 503;
       const extra: Json = {
         ...(r.code ? { type: r.code } : {}),
         ...(r.retryAfterMs ? { retryAfterMs: r.retryAfterMs } : {}),
         ...(r.extra ?? {}),
       };
       const hdrs: Record<string, string> = r.retryAfterMs ? { "Retry-After": String(Math.ceil(r.retryAfterMs / 1000)) } : {};
-      return send(r.status ?? 500, openAiError(r.status ?? 500, r.message, extra), hdrs);
-    }
-
-    // Trigger optional remote prewarm overlap once the request is admitted.
-    this.resolvePrewarmHeader(req.headers, client);
-
-    let sse = false;
-    let finished = false;
-    let lease: Lease | null = null;
-    const ac = new AbortController();
-    const startSse = () => {
-      if (sse) return;
-      sse = true;
-      res.writeHead(200, { "Content-Type": "text/event-stream", "Cache-Control": "no-cache", Connection: "keep-alive" });
-    };
-    const fail = (status: number, message: string, extra: Json = {}) => {
-      finished = true;
-      if (res.writableEnded || res.destroyed) return;
-      if (!sse) return send(status, openAiError(status, message, extra));
-      res.write(`data: ${JSON.stringify(openAiError(status, message, extra))}\n\n`);
-      res.end();
-    };
-    res.on("close", () => {
-      if (finished) return;
-      finished = true;
-      ac.abort();
-      handle.cancel("client closed the request");
-      lease?.release({ failed: true });
-    });
-
-    let keepAlive: NodeJS.Timeout | undefined;
-    if (stream) {
-      const tick = () => {
-        startSse();
-        res.write(": waiting for device\n\n");
-        keepAlive = setTimeout(tick, this.keepAliveMs);
-      };
-      keepAlive = setTimeout(tick, this.keepAliveMs);
-    }
-    try {
-      lease = await handle.granted;
-    } catch (e) {
-      clearTimeout(keepAlive);
-      const r = e as RejectedError;
-      return fail(r.status && r.status !== 499 ? r.status : 503, r.message, {
-        ...(r.code ? { type: r.code } : {}),
-        ...(r.retryAfterMs ? { retryAfterMs: r.retryAfterMs } : {}),
-        ...(r.extra ?? {}),
-      });
-    }
-    clearTimeout(keepAlive);
-    if (finished) return lease.release({ failed: true });
-
-    const inst = lease.instance!;
-    let payload: Json;
-    if (entry.adapter === "llama") {
-      const norm = normalizeChat(body, entry, lane);
-      payload = norm.payload;
-      if (norm.changes.length) this.log("gateway.normalized", { model: publicId, changes: norm.changes });
-      if (entry.slots.persist !== "none" && Number(lane) === entry.slots.persist.slot) {
-        inst.dirtySlots?.add(entry.slots.persist.slot);
-      }
-    } else if (entry.adapter === "llama-router-model") {
-      payload = { ...body, model: entry.id };
-    } else {
-      payload = { ...body };
-    }
-    // llama-server sends nothing until a non-streaming answer is complete, so the stall watchdog
-    // only works on a token stream: ask llama/router engines to stream and rebuild the JSON answer
-    // for non-streaming clients. Plain http entries are passed through untouched.
-    const aggregate = !stream && entry.adapter !== "http" ? new ChatAggregate() : null;
-    if (aggregate) payload = { ...payload, stream: true, stream_options: { ...(payload.stream_options as Json | undefined), include_usage: true } };
-
-    let hung: string | undefined;
-    const trip = (why: string) => {
-      hung = why;
-      ac.abort(new Error(why));
-    };
-    const deadline = setTimeout(() => trip(`no answer within chat deadline of ${this.cfg.policy.timeouts.chatDeadlineMs} ms`), this.cfg.policy.timeouts.chatDeadlineMs);
-    let stall: NodeJS.Timeout | undefined;
-    const alive = () => {
-      clearTimeout(stall);
-      if (stream || aggregate) stall = setTimeout(() => trip(`nothing from engine for ${this.cfg.policy.timeouts.chatStallMs} ms`), this.cfg.policy.timeouts.chatStallMs);
-    };
-    alive();
-
-    const t0 = Date.now();
-    let finishReason: string | null = null;
-    let timings: Json | undefined;
-    try {
-      if (entry.adapter === "llama-router-model") {
-        await clientForRouter(this.cfg, inst).ensure(entry.id, { manageSwap: !isBudgetedRuntime(this.cfg, entry.runtime) });
-      }
-      const upstream = await fetch(`${inst.baseUrl}/v1/chat/completions`, {
-        method: "POST",
-        headers: { ...inst.headers, "Content-Type": "application/json" },
-        body: JSON.stringify(payload),
-        signal: ac.signal,
-      });
-      if (!upstream.ok) {
-        const text = await upstream.text();
-        lease.release();
-        let json: Json;
-        try {
-          json = JSON.parse(text) as Json;
-        } catch {
-          json = openAiError(upstream.status, text.slice(0, 500));
-        }
-        finished = true;
-        if (!sse) return send(upstream.status, json);
-        res.write(`data: ${JSON.stringify(json)}\n\n`);
-        return void res.end();
-      }
-      if (!stream && !aggregate) {
-        const json = (await upstream.json()) as Json;
-        json.model = publicId;
-        finishReason = ((json.choices as Json[] | undefined)?.[0]?.finish_reason as string | undefined) ?? null;
-        timings = json.timings as Json | undefined;
-        lease.release({ chat: cls === "chat" ? { toolCalls: finishReason === "tool_calls" } : undefined });
-        finished = true;
-        return send(200, json);
-      }
-      if (!aggregate) startSse();
-      const reader = upstream.body!.getReader();
-      const decoder = new TextDecoder();
-      let buf = "";
-      const forward = async (line: string) => {
-        if (aggregate) return aggregate.add(line);
-        if (!(await writeDrained(res, this.rewriteLine(line, publicId, (r) => (finishReason = r), (t) => (timings = t)) + "\n", this.cfg.policy.timeouts.chatStallMs))) {
-          throw new Error("the client stopped reading");
-        }
-      };
-      for (;;) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        alive();
-        buf += decoder.decode(value, { stream: true });
-        let nl: number;
-        while ((nl = buf.indexOf("\n")) >= 0) {
-          const line = buf.slice(0, nl);
-          buf = buf.slice(nl + 1);
-          await forward(line);
-        }
-      }
-      if (buf) await forward(buf);
-      if (aggregate) {
-        finishReason = aggregate.finishReason();
-        timings = aggregate.timings;
-      }
-      lease.release({ chat: cls === "chat" ? { toolCalls: finishReason === "tool_calls" } : undefined });
-      finished = true;
-      if (!aggregate) return void res.end();
-      if (aggregate.error) {
-        const err = aggregate.error.error as Json | undefined;
-        const status = typeof err?.code === "number" ? err.code : 500;
-        return send(status, aggregate.error);
-      }
-      send(200, aggregate.toJson(publicId));
-    } catch (e) {
-      const modelOpt = entry.adapter === "llama-router-model" ? { model: entry.id } : {};
-      lease.release(hung ? { failed: true, hung, ...modelOpt } : { failed: true });
-      if (!finished) {
-        fail(503, hung ? `the engine stopped answering (${hung}); it is being restarted` : `the engine failed during the request: ${(e as Error).message}`);
-      }
-    } finally {
-      clearTimeout(deadline);
-      clearTimeout(stall);
-      this.log("gateway.chat", {
-        model: publicId,
-        client,
-        session,
-        lane,
-        cls,
-        stream,
-        finishReason,
-        ms: Date.now() - t0,
-        ...(timings ? { cacheN: timings.cache_n, promptN: timings.prompt_n, predictedN: timings.predicted_n } : {}),
-      });
+      return fail(status, r.message, extra, hdrs);
     }
   }
 
@@ -572,53 +599,44 @@ export class Gateway {
     const engineKey =
       entry.adapter === "llama" ? `llama:${entry.id}` : entry.adapter === "llama-router-model" ? `runtime:${entry.runtime}` : `http:${entry.id}`;
     const lane = entry.adapter === "llama-router-model" ? routerLane(entry, this.cfg) : "0";
-    const handle = this.scheduler.enqueue({
-      key: engineKey,
-      ...(entry.adapter === "llama-router-model" ? { modelId: entry.id } : {}),
-      cls: cls === "chat" ? "interactive" : cls,
-      lane,
-      client,
-      label: `embed ${publicId}`,
-      ...swapGroup(entry),
-    });
-    const ac = new AbortController();
-    const onClose = () => {
-      handle.cancel("client closed the request");
-      ac.abort(new Error("client closed the request"));
-    };
-    res.on("close", onClose);
-    let lease: Lease;
-    try {
-      lease = await handle.granted;
-    } catch (e) {
-      res.off("close", onClose);
-      throw e;
-    }
-    if (res.destroyed) {
-      res.off("close", onClose);
-      return lease.release();
-    }
-    const inst = lease.instance!;
-    try {
-      if (entry.adapter === "llama-router-model") {
-        await clientForRouter(this.cfg, inst).ensure(entry.id, { manageSwap: !isBudgetedRuntime(this.cfg, entry.runtime) });
-      }
-      const up = await fetch(`${inst.baseUrl}/v1/embeddings`, {
-        method: "POST",
-        headers: { ...inst.headers, "Content-Type": "application/json" },
-        body: JSON.stringify({ ...body, ...(entry.adapter === "llama-router-model" ? { model: entry.id } : {}) }),
-        signal: AbortSignal.any([ac.signal, AbortSignal.timeout(120_000)]),
-      });
-      const text = await up.text();
-      lease.release();
-      res.writeHead(up.status, { "Content-Type": "application/json" });
-      res.end(text);
-    } catch (e) {
-      lease.release({ failed: true });
-      throw e;
-    } finally {
-      res.off("close", onClose);
-    }
+    await withLease(
+      this.scheduler,
+      {
+        key: engineKey,
+        ...(entry.adapter === "llama-router-model" ? { modelId: entry.id } : {}),
+        cls: cls === "chat" ? "interactive" : cls,
+        lane,
+        client,
+        label: `embed ${publicId}`,
+        ...swapGroup(entry),
+      },
+      res,
+      {},
+      async (ctx) => {
+        const inst = ctx.lease.instance!;
+        try {
+          if (entry.adapter === "llama-router-model") {
+            await clientForRouter(this.cfg, inst).ensure(entry.id, { manageSwap: !isBudgetedRuntime(this.cfg, entry.runtime) });
+          }
+          ctx.armDeadline(120_000, "embedding engine did not answer within 120000 ms");
+          const up = await fetch(`${inst.baseUrl}/v1/embeddings`, {
+            method: "POST",
+            headers: { ...inst.headers, "Content-Type": "application/json" },
+            body: JSON.stringify({ ...body, ...(entry.adapter === "llama-router-model" ? { model: entry.id } : {}) }),
+            signal: ctx.signal,
+          });
+          const text = await up.text();
+          ctx.release();
+          res.writeHead(up.status, { "Content-Type": "application/json" });
+          res.end(text);
+        } catch (e) {
+          const modelOpt = entry.adapter === "llama-router-model" ? { model: entry.id } : {};
+          ctx.release(ctx.hung ? { failed: true, hung: ctx.hung, ...modelOpt } : { failed: true });
+          if (ctx.closed || res.destroyed) return;
+          throw e;
+        }
+      },
+    );
   }
 
   private rewriteLine(line: string, publicId: string, onFinish: (r: string) => void, onTimings: (t: Json) => void): string {

@@ -1,12 +1,14 @@
 import assert from "node:assert/strict";
 import { chmodSync, mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
 import { Audio } from "./audio.ts";
 import { Blobs, sha256 } from "./blobs.ts";
-import { parseHostConfig } from "./config/loader.ts";
+import { loraKey, parseHostConfig } from "./config/loader.ts";
+import type { EngineManager, Instance } from "./engines/adapter.ts";
 import { LocalEngineManager } from "./engines/manager.ts";
 import type { GpuProbe } from "./engines/nvidia.ts";
 import { Gateway } from "./gateway.ts";
@@ -200,23 +202,45 @@ describe("HTTP end-to-end (chat, exclusivity, audio, blobs, sd+cli tasks, upstre
         "stub-sd",
         `
         const http = require("node:http");
+        const zlib = require("node:zlib");
         const args = process.argv.slice(2);
         const port = Number(args[args.indexOf("--listen-port") + 1]);
         const jobs = new Map();
+        const counts = {};
+        let seq = 0;
         http.createServer((req, res) => {
           if (req.url === "/sdcpp/v1/models/status") { res.writeHead(200); return res.end("{}"); }
           if (req.url === "/sdcpp/v1/capabilities") {
             res.writeHead(200, { "Content-Type": "application/json" });
             return res.end(JSON.stringify({ generation_model_selection: true, hello: "upstream" }));
           }
+          if (req.url === "/gzip-test") {
+            const gz = zlib.gzipSync(Buffer.from("compressed-payload"));
+            res.writeHead(200, { "Content-Type": "text/plain", "Content-Encoding": "gzip", "Content-Length": String(gz.length) });
+            return res.end(gz);
+          }
+          if (req.url === "/counts") {
+            res.writeHead(200, { "Content-Type": "application/json" });
+            return res.end(JSON.stringify(counts));
+          }
           if (req.method === "POST" && req.url === "/sdcpp/v1/img_gen") {
             const chunks = [];
             req.on("data", (c) => chunks.push(c));
             req.on("end", () => {
               const body = JSON.parse(Buffer.concat(chunks).toString("utf8"));
-              const id = "sd-" + body.seed;
-              const lora = body.lora ? ":" + body.lora.map((l) => l.path + "@" + l.multiplier).join(",") : "";
-              jobs.set(id, { id, status: "completed", result: { images: [{ index: 0, b64_json: Buffer.from("PNG:" + body.prompt + ":" + body.seed + lora).toString("base64") }] }, error: null });
+              const k = body.prompt + ":" + body.seed;
+              counts[k] = (counts[k] || 0) + 1;
+              if (body.prompt === "fail-400") {
+                res.writeHead(400, { "Content-Type": "application/json" });
+                return res.end(JSON.stringify({ error: { message: "bad parameter" } }));
+              }
+              const id = "sd-" + (++seq) + "-" + body.seed;
+              if (body.prompt === "flaky-second" && body.seed === 11 && counts[k] === 1) {
+                jobs.set(id, { id, status: "failed", result: null, error: { message: "transient oom" } });
+              } else {
+                const lora = body.lora ? ":" + body.lora.map((l) => l.path + "@" + l.multiplier).join(",") : "";
+                jobs.set(id, { id, status: "completed", result: { images: [{ index: 0, b64_json: Buffer.from("PNG:" + body.prompt + ":" + body.seed + lora).toString("base64") }] }, error: null });
+              }
               res.writeHead(200, { "Content-Type": "application/json" });
               res.end(JSON.stringify({ id }));
             });
@@ -323,13 +347,16 @@ describe("HTTP end-to-end (chat, exclusivity, audio, blobs, sd+cli tasks, upstre
 
         const apiIdx = (await (await fetch(`${base}/api`)).json()) as {
           service: string;
-          capabilities: { openai: { chat: { id: string; description?: string; tags: string[] }[] } };
+          capabilities: { openai: { chat: { id: string; roles: string[]; description?: string; tags: string[] }[] } };
         };
         assert.equal(apiIdx.service, "model-service");
-        // Discovery metadata: recipe values with enable overrides.
+        // Discovery metadata: recipe values with enable overrides, plus roles targeting each entry.
         assert.deepEqual(
-          apiIdx.capabilities.openai.chat.map((m) => [m.id, m.description, m.tags]),
-          [["qwen-chat", "General chat", ["general"]], ["medgemma-chat", "Medical specialist", ["medical", "consult"]]],
+          apiIdx.capabilities.openai.chat.map((m) => [m.id, m.roles, m.description, m.tags]),
+          [
+            ["qwen-chat", ["judge"], "General chat", ["general"]],
+            ["medgemma-chat", [], "Medical specialist", ["medical", "consult"]],
+          ],
         );
 
         const oas = (await (await fetch(`${base}/openapi.json`)).json()) as {
@@ -712,12 +739,420 @@ describe("HTTP end-to-end (chat, exclusivity, audio, blobs, sd+cli tasks, upstre
         });
         assert.equal(del2.status, 200);
         assert.equal(((await del2.json()) as { released: boolean }).released, true);
+
+        // 9. Hardening checks: streaming blob errors & GC, gzip upstream header stripping,
+        // canonical JSON idempotency, SD partial-seed resume, and non-retryable 4xx SdError.
+        const badBlob = await fetch(`${base}/api/blobs/${"a".repeat(64)}`, {
+          method: "PUT",
+          headers: { "Content-Type": "application/octet-stream", "X-Client-Id": "hermes" },
+          body: Buffer.from("wrong-hash-bytes"),
+        });
+        assert.equal(badBlob.status, 400);
+        // Blob GC safely skips non-hex dirs like .tmp created by putStream.
+        tasks.gc();
+
+        // Upstream proxy strips content-encoding/content-length after undici decompresses gzip.
+        const gzRes = await fetch(`${base}/upstream/sd/gzip-test`, { headers: { "X-Client-Id": "hermes" } });
+        assert.equal(gzRes.status, 200);
+        assert.equal(gzRes.headers.get("content-encoding"), null);
+        assert.equal(await gzRes.text(), "compressed-payload");
+
+        // Canonical JSON idempotency: reordered keys hit the existing task (200) instead of 409.
+        const subA = await fetch(`${base}/api/tasks`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "X-Client-Id": "hermes" },
+          body: JSON.stringify({ kind: "sd", idempotencyKey: "canon-1", recipe: "demo-sd", prompt: "canon", width: 512, height: 512, seed: 42 }),
+        });
+        assert.equal(subA.status, 202);
+        const taskA = (await subA.json()) as { id: string };
+        const subB = await fetch(`${base}/api/tasks`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "X-Client-Id": "hermes" },
+          body: JSON.stringify({ seed: 42, height: 512, width: 512, prompt: "canon", recipe: "demo-sd", idempotencyKey: "canon-1", kind: "sd" }),
+        });
+        assert.equal(subB.status, 200);
+        assert.equal(((await subB.json()) as { id: string }).id, taskA.id);
+        const waitA = (await (await fetch(`${base}/api/tasks/${taskA.id}/wait?timeoutMs=5000`, { headers: { "X-Client-Id": "hermes" } })).json()) as { state: string };
+        assert.equal(waitA.state, "committed");
+
+        // Partial-seed checkpointing: seed 11 fails once; retry resumes at seed 11 without re-rendering seed 10.
+        const flakySub = await fetch(`${base}/api/tasks`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "X-Client-Id": "hermes" },
+          body: JSON.stringify({ kind: "sd", idempotencyKey: "flaky-1", recipe: "demo-sd", prompt: "flaky-second", width: 512, height: 512, n: 2, seed: 10 }),
+        });
+        assert.equal(flakySub.status, 202);
+        const flakyId = ((await flakySub.json()) as { id: string }).id;
+        const flakyDone = (await (await fetch(`${base}/api/tasks/${flakyId}/wait?timeoutMs=5000`, { headers: { "X-Client-Id": "hermes" } })).json()) as {
+          state: string;
+          result: { images: { seed: number; blob: string }[] };
+        };
+        assert.equal(flakyDone.state, "committed");
+        assert.deepEqual(flakyDone.result.images.map((i) => i.seed), [10, 11]);
+
+        // Deterministic 4xx SdError fails immediately without burning retries.
+        const badSdSub = await fetch(`${base}/api/tasks`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "X-Client-Id": "hermes" },
+          body: JSON.stringify({ kind: "sd", idempotencyKey: "bad-400", recipe: "demo-sd", prompt: "fail-400", width: 512, height: 512, seed: 1 }),
+        });
+        const badSdId = ((await badSdSub.json()) as { id: string }).id;
+        const badSdDone = (await (await fetch(`${base}/api/tasks/${badSdId}/wait?timeoutMs=5000`, { headers: { "X-Client-Id": "hermes" } })).json()) as { state: string };
+        assert.equal(badSdDone.state, "failed");
+
+        const counts = (await (await fetch(`${base}/upstream/sd/counts`, { headers: { "X-Client-Id": "hermes" } })).json()) as Record<string, number>;
+        assert.equal(counts["flaky-second:10"], 1, "completed seed 10 must not be re-rendered on retry");
+        assert.equal(counts["flaky-second:11"], 2, "failed seed 11 retries once and succeeds");
+        assert.equal(counts["fail-400:1"], 1, "4xx SdError must not be retried");
+
+        // Owner replay succeeds even while another client holds exclusivity.
+        await fetch(`${base}/api/client/release`, { method: "POST", headers: { "X-Client-Id": "hermes" } });
+        await fetch(`${base}/upstream/sd/counts`, { headers: { "X-Client-Id": "other-client" } });
+        const replayUnderOther = await fetch(`${base}/api/tasks`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "X-Client-Id": "hermes" },
+          body: JSON.stringify({ kind: "sd", idempotencyKey: "canon-1", recipe: "demo-sd", prompt: "canon", width: 512, height: 512, seed: 42 }),
+        });
+        assert.equal(replayUnderOther.status, 200);
+        assert.equal(((await replayUnderOther.json()) as { id: string }).id, taskA.id);
+
+        // 10. Astra review regressions: truncated blob self-healing, legacy idempotency hash,
+        // transactional allowRetryCancelled, and indexed SD checkpoint resume without duplicates.
+        await fetch(`${base}/api/client/release`, { method: "POST", headers: { "X-Client-Id": "other-client" } });
+        const healBytes = Buffer.from("complete-blob-content-123456");
+        const healSha = sha256(healBytes);
+        // Simulate a pre-existing truncated file at the canonical path; putStream must overwrite it.
+        const healPath = blobs.path(healSha);
+        mkdirSync(join(blobs.dir, healSha.slice(0, 2)), { recursive: true });
+        writeFileSync(healPath, Buffer.from("short"));
+        const healPut = await fetch(`${base}/api/blobs/${healSha}`, {
+          method: "PUT",
+          headers: { "Content-Type": "application/octet-stream", "X-Client-Id": "hermes" },
+          body: healBytes,
+        });
+        assert.equal(healPut.status, 201);
+        assert.deepEqual(blobs.read(healSha), healBytes, "putStream must heal truncated existing blob");
+
+        // Legacy idempotency hash compatibility: pre-patch raw JSON hash replays as 200.
+        const legacyBody = { seed: 77, kind: "sd", idempotencyKey: "legacy-1", recipe: "demo-sd", prompt: "legacy", width: 512, height: 512 };
+        const legacyHash = sha256(Buffer.from(JSON.stringify(legacyBody)));
+        store.insertTask({ id: "00000000-0000-4000-8000-000000000001", client: "hermes", idem: "legacy-1", bodyHash: legacyHash, body: legacyBody, createdAt: Date.now() });
+        store.setTask("00000000-0000-4000-8000-000000000001", "committed", { recipe: "demo-sd", images: [] });
+        const legacyReplay = await fetch(`${base}/api/tasks`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "X-Client-Id": "hermes" },
+          body: JSON.stringify(legacyBody),
+        });
+        assert.equal(legacyReplay.status, 200);
+        assert.equal(((await legacyReplay.json()) as { id: string }).id, "00000000-0000-4000-8000-000000000001");
+
+        // Transactional allowRetryCancelled: different prompt on cancelled key returns 409 and keeps cancelled row.
+        const cancelledId = "00000000-0000-4000-8000-000000000002";
+        const origImgBody = { kind: "sd", idempotencyKey: "openai-images:retry-key", recipe: "demo-sd", prompt: "original", width: 512, height: 512, n: 1, priority: "interactive", label: "openai image demo-sd" };
+        store.insertTask({ id: cancelledId, client: "hermes", idem: "openai-images:retry-key", bodyHash: sha256(Buffer.from(JSON.stringify(origImgBody))), body: origImgBody, createdAt: Date.now() });
+        store.setTask(cancelledId, "cancelled", null, "cancelled");
+        const badRetry = await fetch(`${base}/v1/images/generations`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "X-Client-Id": "hermes", "Idempotency-Key": "retry-key" },
+          body: JSON.stringify({ model: "demo-sd", prompt: "different prompt", size: "512x512" }),
+        });
+        assert.equal(badRetry.status, 409);
+        assert.equal(store.task(cancelledId)?.state, "cancelled", "rejected retry must not delete cancelled row");
+
+        // Indexed SD checkpoint resume: missing seed-0 blob + valid seed-1 blob must commit [20, 21, 22] with no duplicates.
+        const seed21Blob = blobs.put(Buffer.from("PNG:resume-gap:21"));
+        const gapTaskId = "00000000-0000-4000-8000-000000000003";
+        const gapBody = { kind: "sd", idempotencyKey: "gap-1", recipe: "demo-sd", prompt: "resume-gap", width: 512, height: 512, n: 3, seed: 20 };
+        store.insertTask({ id: gapTaskId, client: "hermes", idem: "gap-1", bodyHash: "gap-hash", body: gapBody, createdAt: Date.now() });
+        store.setTask(gapTaskId, "running", {
+          recipe: "demo-sd",
+          images: [
+            { index: 0, seed: 20, blob: "b".repeat(64), renderMs: 5 },
+            { index: 1, seed: 21, blob: seed21Blob, renderMs: 5 },
+          ],
+        });
+        await tasks.resumeAll();
+        const gapDone = (await (await fetch(`${base}/api/tasks/${gapTaskId}/wait?timeoutMs=5000`, { headers: { "X-Client-Id": "hermes" } })).json()) as {
+          state: string;
+          result: { images: { seed: number; blob: string }[] };
+        };
+        assert.equal(gapDone.state, "committed");
+        assert.deepEqual(gapDone.result.images.map((i) => i.seed), [20, 21, 22]);
+        assert.equal(gapDone.result.images[1]!.blob, seed21Blob, "preserved existing seed 21 blob without re-rendering");
       } finally {
         server.close();
         await tasks.shutdown();
         store.close();
       }
     } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("releases SD lease cleanly when online reload removes or invalidates a queued task's LoRA", async () => {
+    const tmp = mkdtempSync(join(tmpdir(), "ms-sd-reload-lora-"));
+    const sdSubmits: Array<{ prompt: string; lora?: Array<{ path: string; multiplier: number }> }> = [];
+    const sdJobs = new Map<string, { id: string; status: string; result: { images: { b64_json: string }[] } }>();
+    let nextJob = 1;
+    const sdServer = createServer((req, res) => {
+      const chunks: Buffer[] = [];
+      req.on("data", (c) => chunks.push(c));
+      req.on("end", () => {
+        if (req.method === "POST" && req.url === "/sdcpp/v1/img_gen") {
+          const body = JSON.parse(Buffer.concat(chunks).toString("utf8")) as {
+            prompt: string;
+            lora?: Array<{ path: string; multiplier: number }>;
+          };
+          sdSubmits.push({ prompt: body.prompt, lora: body.lora });
+          const id = `job-${nextJob++}`;
+          sdJobs.set(id, {
+            id,
+            status: "completed",
+            result: { images: [{ b64_json: Buffer.from(`PNG:${body.prompt}`).toString("base64") }] },
+          });
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ id, status: "queued" }));
+          return;
+        }
+        if (req.method === "GET" && req.url?.startsWith("/sdcpp/v1/jobs/")) {
+          const id = req.url.slice("/sdcpp/v1/jobs/".length);
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify(sdJobs.get(id) ?? { id, status: "failed" }));
+          return;
+        }
+        res.writeHead(404);
+        res.end();
+      });
+    });
+
+    try {
+      await new Promise<void>((res) => sdServer.listen(0, "127.0.0.1", () => res()));
+      const sdBaseUrl = `http://127.0.0.1:${(sdServer.address() as AddressInfo).port}`;
+
+      const recipesDir = join(tmp, "recipes");
+      const modelsDir = join(tmp, "models");
+      mkdirSync(join(recipesDir, "t"), { recursive: true });
+      mkdirSync(modelsDir, { recursive: true });
+      const modelFile = join(modelsDir, "m.gguf");
+      const diffFile = join(modelsDir, "d.gguf");
+      const loraFile = join(modelsDir, "style.safetensors");
+      writeFileSync(modelFile, "m");
+      writeFileSync(diffFile, "d");
+      writeFileSync(loraFile, "l");
+
+      const writeRecipes = (opts: { includeStyle: boolean; desc?: string }) => {
+        writeFileSync(
+          join(recipesDir, "t/chat.json"),
+          JSON.stringify({ adapter: "llama", name: "chat", context: 4096, files: { model: modelFile } }),
+        );
+        writeFileSync(
+          join(recipesDir, "t/sd.json"),
+          JSON.stringify({
+            adapter: "sd-recipe",
+            ...(opts.desc ? { description: opts.desc } : {}),
+            sdRecipe: "qwen_image_t2i",
+            files: { diffusion_model: diffFile },
+            ...(opts.includeStyle ? { loras: { style: { file: loraFile, strength: 0.6 } } } : {}),
+            sample: { sample_steps: 4 },
+            limits: { maxPixels: 1024 * 1024, maxInputImages: 4 },
+            modes: ["generate"],
+          }),
+        );
+      };
+
+      const loadCfg = () =>
+        parseHostConfig(
+          {
+            schemaVersion: 2,
+            dataRoot: join(tmp, "data"),
+            modelsDir,
+            recipeDirs: [recipesDir],
+            binaries: { llama: "/bin/true", sd: "/bin/true" },
+            devices: { gpu0: { kind: "gpu", uuid: "GPU-0", freeMs: 20, freedMs: 100 } },
+            policy: {
+              exclusivity: { mode: "shared", onConflict: "reject", idleReleaseMs: 60_000 },
+              scheduler: { holdMs: 20, idleReturnMs: 50, pollBackoffMs: [5, 10] },
+              timeouts: { drainTimeoutMs: 1000 },
+            },
+            runtimes: { "sd-main": { adapter: "sd", binary: "sd", devices: ["gpu0"], backend: "cuda0" } },
+            enable: {
+              chat: { recipe: "t/chat", devices: ["gpu0"], slots: { count: 1, persist: "none" } },
+              "demo-sd": { recipe: "t/sd", runtime: "sd-main" },
+            },
+            endpoints: { openai: { chat: { chat: "chat" } } },
+          },
+          join(tmp, "host.json"),
+          { rootDir: tmp },
+        );
+
+      writeRecipes({ includeStyle: true });
+      const cfg = loadCfg();
+      const unavailable = new Map<string, string>();
+      const fakeEngines: EngineManager = {
+        async start(key): Promise<Instance> {
+          const kind = key.startsWith("runtime:") ? "sd" : "llama";
+          return {
+            key,
+            kind,
+            targetId: key.slice(key.indexOf(":") + 1),
+            devices: ["gpu0"],
+            baseUrl: kind === "sd" ? sdBaseUrl : "http://127.0.0.1:1",
+            headers: {},
+            proc: { name: key, pid: 2001, startTime: "1", cmd: [key], startedAt: Date.now() },
+            exited: new Promise<string>(() => {}),
+            dirtySlots: new Set(),
+          };
+        },
+        async stop() {},
+        async saveState() {
+          return { tokens: 0, skipped: true };
+        },
+        async restoreState() {
+          return 0;
+        },
+        async unloadModel() {},
+        async warmPageCache() {},
+        async runCli() {
+          return { outputs: {}, durationMs: 1 };
+        },
+        async memory() {
+          return { usedMiB: 0, totalMiB: 24_000, freeMiB: 24_000, ownPids: [], foreignPids: [] };
+        },
+      };
+
+      const store = new Store(join(tmp, "data/state.sqlite"));
+      const blobs = new Blobs(join(tmp, "data/blobs"));
+      const sched = new Scheduler(cfg, fakeEngines, noopLog, unavailable);
+      const tasks = new Tasks(cfg, store, blobs, fakeEngines, sched, noopLog, unavailable, 2);
+      sched.start();
+
+      let chatLease: Awaited<ReturnType<Scheduler["enqueue"]>["granted"]> | null = null;
+      try {
+        // 1. Hold conflicting chat lease, queue SD task with "style", then remove "style" via real Scheduler.applyConfig.
+        chatLease = await sched.enqueue({ key: "llama:chat", cls: "chat", client: "c1" }).granted;
+        const sub1 = await tasks.submit("c1", {
+          kind: "sd",
+          idempotencyKey: "reload-remove-style",
+          recipe: "demo-sd",
+          prompt: "remove-style",
+          width: 512,
+          height: 512,
+          lora: [{ id: "style", strength: 0.8 }],
+        });
+        const id1 = sub1.task.id as string;
+        assert.equal(sub1.task.state, "accepted");
+        await new Promise((r) => setTimeout(r, 15));
+        assert.equal(sched.status().devices[0]!.queue.interactive, 1, "SD task must be queued behind chat lease");
+
+        writeRecipes({ includeStyle: false });
+        const nextNoStyle = loadCfg();
+        const reloadDone = sched.applyConfig(nextNoStyle, () => {
+          tasks.applyConfig(nextNoStyle);
+        });
+        chatLease.release();
+        chatLease = null;
+        await reloadDone;
+
+        const row1 = await tasks.wait(id1, 3000);
+        assert.equal(row1?.state, "failed");
+        assert.match(String(row1?.error ?? ""), /style/, "failure must name the removed adapter");
+        assert.equal(sdSubmits.length, 0, "must not submit an upstream render for removed adapter");
+        assert.equal(sched.status().devices[0]!.running.length, 0, "SD lease must not leak after reload failure");
+
+        // Subsequent plain render must complete without stalling on a leaked lane.
+        const plain1 = await tasks.submit("c1", {
+          kind: "sd",
+          idempotencyKey: "plain-after-remove",
+          recipe: "demo-sd",
+          prompt: "plain-1",
+          width: 512,
+          height: 512,
+        });
+        const plainRow1 = await tasks.wait(plain1.task.id as string, 3000);
+        assert.equal(plainRow1?.state, "committed");
+        assert.equal(sdSubmits.length, 1);
+
+        // 2. Restore "style", queue a task with it, then mark "style" unavailable during reload.
+        writeRecipes({ includeStyle: true });
+        const nextWithStyle = loadCfg();
+        await sched.applyConfig(nextWithStyle, () => {
+          tasks.applyConfig(nextWithStyle);
+        });
+
+        chatLease = await sched.enqueue({ key: "llama:chat", cls: "chat", client: "c1" }).granted;
+        const sub2 = await tasks.submit("c1", {
+          kind: "sd",
+          idempotencyKey: "reload-unavail-style",
+          recipe: "demo-sd",
+          prompt: "unavail-style",
+          width: 512,
+          height: 512,
+          lora: [{ id: "style", strength: 0.75 }],
+        });
+        const id2 = sub2.task.id as string;
+        assert.equal(sub2.task.state, "accepted");
+        await new Promise((r) => setTimeout(r, 15));
+        assert.equal(sched.status().devices[0]!.queue.interactive, 1, "SD task must be queued behind chat lease");
+
+        const nextUnavail = loadCfg();
+        const reloadDone2 = sched.applyConfig(nextUnavail, () => {
+          tasks.applyConfig(nextUnavail);
+          unavailable.set(loraKey("demo-sd", "style"), "missing sd link: style");
+        });
+        chatLease.release();
+        chatLease = null;
+        await reloadDone2;
+
+        const row2 = await tasks.wait(id2, 3000);
+        assert.equal(row2?.state, "failed");
+        assert.match(String(row2?.error ?? ""), /style/);
+        assert.equal(sdSubmits.length, 1, "must not submit an upstream render for unavailable adapter");
+        assert.equal(sched.status().devices[0]!.running.length, 0, "SD lease must not leak after unavailable adapter");
+
+        const plain2 = await tasks.submit("c1", {
+          kind: "sd",
+          idempotencyKey: "plain-after-unavail",
+          recipe: "demo-sd",
+          prompt: "plain-2",
+          width: 512,
+          height: 512,
+        });
+        assert.equal((await tasks.wait(plain2.task.id as string, 3000))?.state, "committed");
+        assert.equal(sdSubmits.length, 2);
+
+        // 3. Control: unrelated recipe edit (description change) preserves queued task's frozen LoRA strength.
+        unavailable.clear();
+        chatLease = await sched.enqueue({ key: "llama:chat", cls: "chat", client: "c1" }).granted;
+        const sub3 = await tasks.submit("c1", {
+          kind: "sd",
+          idempotencyKey: "reload-control-style",
+          recipe: "demo-sd",
+          prompt: "control-style",
+          width: 512,
+          height: 512,
+          lora: [{ id: "style", strength: 0.85 }],
+        });
+        writeRecipes({ includeStyle: true, desc: "updated description" });
+        const nextControl = loadCfg();
+        const reloadDone3 = sched.applyConfig(nextControl, () => {
+          tasks.applyConfig(nextControl);
+        });
+        chatLease.release();
+        chatLease = null;
+        await reloadDone3;
+
+        const row3 = await tasks.wait(sub3.task.id as string, 3000);
+        assert.equal(row3?.state, "committed");
+        assert.equal(sdSubmits.length, 3);
+        assert.equal(sdSubmits[2]!.lora?.[0]?.multiplier, 0.85, "must preserve strength frozen at submit");
+      } finally {
+        chatLease?.release();
+        await tasks.shutdown();
+        await sched.shutdown();
+        store.close();
+      }
+    } finally {
+      sdServer.close();
       rmSync(tmp, { recursive: true, force: true });
     }
   });

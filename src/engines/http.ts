@@ -30,8 +30,8 @@ export async function startHttp(ctx: AdapterContext, entry: EnabledHttp): Promis
     files: launchFiles(ctx.cfg, engineKey),
     timeoutMs: Math.min(entry.readyTimeoutMs, entry.health.timeoutMs),
     baseUrl,
-    ready: async (u) => {
-      const r = await fetch(`${u}${healthPath}`, { signal: AbortSignal.timeout(5000) });
+    ready: async (u, signal) => {
+      const r = await fetch(`${u}${healthPath}`, { signal });
       return r.status === entry.health.expectStatus;
     },
   });

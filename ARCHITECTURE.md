@@ -4,7 +4,7 @@ This document explains how model-service works: first the idea in plain words, t
 
 ## 1. The problem in one paragraph
 
-One machine, a few GPUs and a CPU, and more models than fit at once. Several programs want to use those models at the same time: a coding harness that chats with a large model and occasionally needs a medical or embedding model, an art studio that renders images and enhances prompts, a translation tool, ad hoc scripts. A GPU can only host one engine at a time without memory thrash, engines take seconds to start and stop, and nobody wants to stop and restart servers by hand. model-service sits between the programs and the hardware. It owns the devices, starts and stops engines on demand, decides which waiting request deserves the GPU next, and shows every client the same OpenAI-compatible API so that the programs never need to know which binary, file, or GPU serves them.
+One machine, a few GPUs and a CPU, and more models than fit at once. Several programs want to use those models at the same time: a coding harness that chats with a large model and occasionally needs a medical or embedding model, an art studio that renders images and enhances prompts, a translation tool, ad hoc scripts. Devices default to hosting one engine at a time to avoid memory thrash (with opt-in budgeted co-residency where explicitly configured), engines take seconds to start and stop, and nobody wants to stop and restart servers by hand. model-service sits between the programs and the hardware. It owns the devices, starts and stops engines on demand, decides which waiting request deserves the GPU next, and shows every client the same OpenAI-compatible API so that the programs never need to know which binary, file, or GPU serves them.
 
 ## 2. The picture
 
@@ -28,7 +28,7 @@ One machine, a few GPUs and a CPU, and more models than fit at once. Several pro
                                 │ "switch gpu0 to engine X" / "stop"
                                 ▼
 ┌─────────────────────────────────────────────────────────────────────┐
-│ Device pool            one engine per device, verified transitions  │
+│ Device pool   exclusive or budgeted ownership, verified transitions │
 │  ┌─────────┐   ┌─────────┐   ┌─────────┐                            │
 │  │ gpu0    │   │ gpu1    │   │ cpu     │                            │
 │  │ llama   │   │ sd      │   │ llama   │   ← engine processes       │
@@ -46,7 +46,7 @@ A short set of words is used consistently throughout the service, its configurat
 | Word | Meaning |
 | --- | --- |
 | **Device** | A schedulable resource: one GPU (identified by its UUID) or the CPU. Devices are declared in the host configuration. |
-| **Engine** | One running server process (or a one-shot process) bound to one or more devices. At most one engine owns a device at a time. |
+| **Engine** | One running server process (or a one-shot process) bound to one or more devices. By default at most one engine owns a device; devices opted into budgeted sharing may host co-resident engines within a declared memory budget. |
 | **Engine key** | The scheduler's name for an engine: `llama:<id>`, `runtime:<id>`, `http:<id>`, `cli:<id>`. |
 | **Recipe** | A reusable description of a model: which adapter runs it, which files it needs, how to launch it, what it can do, and human-readable metadata. Recipes do not say where they run. |
 | **Enabled entry** | A recipe placed on this host: the recipe plus the device(s) it may use, overrides, and per-host options. The set of enabled entries is the set of things the scheduler can start. |
@@ -218,7 +218,7 @@ There are four kinds of locking in the service, at four different levels. Keepin
 ┌──────────────────────────────────────────────────────────────┐
 │ Level 0  host singleton: one model-service per machine       │
 │ ┌──────────────────────────────────────────────────────────┐ │
-│ │ Level 1  device ownership: one engine per device          │ │
+│ │ Level 1  device ownership: exclusive or budgeted         │ │
 │ │ ┌──────────────────────────────────────────────────────┐ │ │
 │ │ │ Level 2  leases: one request per lane of an engine    │ │ │
 │ │ └──────────────────────────────────────────────────────┘ │ │
@@ -378,7 +378,7 @@ An engine that accepted a request and stopped producing output is a hung engine,
 
 ### 7.5 Operator controls
 
-`drain` stops granting leases on a device, waits for running work, stops the engine, and leaves the device empty until `resume`. `release` clears a client's ownership. `shutdown` drains everything with a bounded wait. These are loopback-only routes, exercised through a small admin command, so that a remote client can never take a device away from a local user.
+`drain` stops granting leases on a device, waits for running work, stops the engine, and leaves the device empty until `resume` (returning retryable `503` while keeping admission closed if an in-flight transition or active CLI process has not settled before timeout). `release` clears a client's ownership. `shutdown` drains everything with a bounded wait. These are loopback-only routes, exercised through a small admin command, so that a remote client can never take a device away from a local user.
 
 ## 8. Engines
 
@@ -467,7 +467,7 @@ The task `check` route validates a body without running it, so a client can disc
 
 A LoRA is a small file that modifies a base model's behaviour at request time. The service treats adapters as part of a recipe, not as separate models, because an adapter is meaningless without its base.
 
-**Declaration.** A recipe lists its adapters by id with their files. The files are installed and linked like any other model file, and availability reports them individually: an entry whose base is installed but whose adapter is missing is available for plain requests and reports the adapter as missing.
+**Declaration.** A recipe lists its adapters by id with their files. The files are installed and linked like any other model file. Availability differs by engine family because of how each loads adapters: for the image runtime, adapters are applied per request, so a missing adapter disables only that adapter while the base entry stays available for plain requests; for chat entries (`llama` and `llama-router-model`), every declared adapter is loaded when the model starts, so a missing adapter marks the entry itself unavailable (and can prevent a router from starting if the entry is startup-pinned).
 
 **Discovery.** The models list shows each entry's adapters, so a client can offer them without a separate catalogue.
 
@@ -503,7 +503,7 @@ reload requested (admin route, admin command, or SIGHUP)
    └─ swap the published tables, roles, policy, and discovery
 ```
 
-The launch fingerprint (binary, files, flags, devices, isolation settings) is the key idea: an engine whose fingerprint is unchanged is provably the same thing the new configuration would start, so it stays. Everything that is only metadata (descriptions, tags, aliases, roles, scheduler timings) applies instantly. Work queued for a restarted engine waits rather than failing.
+The launch fingerprint (binary, files, flags, devices, isolation settings) is the key idea: an engine whose fingerprint is unchanged is provably the same thing the new configuration would start, so it stays. While a reload is in flight, admission is frozen for stale or removed engine keys so idle devices cannot launch an outgoing configuration mid-reload; if a stale CLI process is still active past the drain timeout, the reload rejects with retryable `503` without swapping configuration. Everything that is only metadata (descriptions, tags, aliases, roles, scheduler timings) applies instantly. Work queued for a restarted engine waits rather than failing, while work queued for a removed or moved entry fails cleanly with retryable `503`.
 
 Installing model files is likewise an online operation: the installer only ever adds files and links, never overwrites, so it can run while engines serve; a reload afterwards makes the new entries available.
 

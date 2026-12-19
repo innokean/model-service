@@ -14,7 +14,14 @@ export function apiIndex(cfg: ResolvedConfig, unavailable: Map<string, string>) 
   const cliRecipes = enabled.filter((e): e is EnabledCli => e.adapter === "cli");
   const httpEntries = enabled.filter((e): e is EnabledHttp => e.adapter === "http");
 
-  const bindStatus = (table: Record<string, string>) =>
+  const rolesByTarget = new Map<string, string[]>();
+  for (const [role, target] of Object.entries(cfg.endpoints.roles)) {
+    const list = rolesByTarget.get(target);
+    if (list) list.push(role);
+    else rolesByTarget.set(target, [role]);
+  }
+
+  const bindStatus = (table: Record<string, string>, includeRoles = false) =>
     Object.entries(table).map(([id, target]) => {
       const e = cfg.enabled[target];
       const runtimeKey = e && "runtime" in e ? `runtime:${e.runtime}` : undefined;
@@ -22,6 +29,7 @@ export function apiIndex(cfg: ResolvedConfig, unavailable: Map<string, string>) 
       return {
         id,
         target,
+        ...(includeRoles ? { roles: rolesByTarget.get(target) ?? [] } : {}),
         ...(e?.description ? { description: e.description } : {}),
         tags: e?.tags ?? [],
         ...(e && "loras" in e ? { loras: loraView(e, unavailable) } : {}),
@@ -49,7 +57,7 @@ export function apiIndex(cfg: ResolvedConfig, unavailable: Map<string, string>) 
     },
     capabilities: {
       openai: {
-        chat: bindStatus(cfg.endpoints.openai.chat),
+        chat: bindStatus(cfg.endpoints.openai.chat, true),
         embeddings: bindStatus(cfg.endpoints.openai.embeddings),
         images: bindStatus(cfg.endpoints.openai.images),
         stt: bindStatus(cfg.endpoints.openai.stt),
