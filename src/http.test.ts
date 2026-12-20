@@ -2714,3 +2714,826 @@ describe("Change B: operation discovery, per-operation routing, and reload", () 
     }
   });
 });
+
+describe("Change C: HTTP coding -> SD image -> judge switching contract", () => {
+  interface CapturedHttpReq {
+    url: string;
+    headers: Record<string, string | string[] | undefined>;
+    body: Record<string, unknown>;
+  }
+
+  interface ReconstructedToolCall {
+    id: string;
+    type: string;
+    function: { name: string; arguments: string };
+  }
+
+  async function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {
+    let timer: NodeJS.Timeout | undefined;
+    try {
+      return await Promise.race([
+        promise,
+        new Promise<never>((_, rej) => {
+          timer = setTimeout(() => rej(new Error(`timed out after ${ms} ms waiting for ${label}`)), ms);
+        }),
+      ]);
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }
+
+  function parseStreamedToolCall(sseText: string): { toolCalls: ReconstructedToolCall[]; finishReason: string | null } {
+    const byIdx = new Map<number, ReconstructedToolCall>();
+    let finishReason: string | null = null;
+    for (const rawLine of sseText.split(/\r?\n/)) {
+      if (!rawLine.startsWith("data: ")) continue;
+      const payload = rawLine.slice(6).trim();
+      if (payload === "[DONE]") break;
+      const chunk = JSON.parse(payload) as {
+        choices?: {
+          delta?: {
+            tool_calls?: { index?: number; id?: string; type?: string; function?: { name?: string; arguments?: string } }[];
+          };
+          finish_reason?: string | null;
+        }[];
+      };
+      const ch = chunk.choices?.[0];
+      if (!ch) continue;
+      if (typeof ch.finish_reason === "string") finishReason = ch.finish_reason;
+      for (const tc of ch.delta?.tool_calls ?? []) {
+        const idx = typeof tc.index === "number" ? tc.index : 0;
+        const cur = byIdx.get(idx) ?? { id: "", type: "", function: { name: "", arguments: "" } };
+        if (typeof tc.id === "string") cur.id += tc.id;
+        if (typeof tc.type === "string") cur.type = tc.type;
+        if (typeof tc.function?.name === "string") cur.function.name += tc.function.name;
+        if (typeof tc.function?.arguments === "string") cur.function.arguments += tc.function.arguments;
+        byIdx.set(idx, cur);
+      }
+    }
+    const toolCalls = [...byIdx.entries()].sort((a, b) => a[0] - b[0]).map(([, tc]) => tc);
+    return { toolCalls, finishReason };
+  }
+
+  async function waitUntil(pred: () => boolean, ms: number, label: string): Promise<void> {
+    const deadline = Date.now() + ms;
+    while (!pred()) {
+      if (Date.now() >= deadline) throw new Error(`timed out waiting for ${label}`);
+      await new Promise((r) => setTimeout(r, 5));
+    }
+  }
+
+  async function withChangeCHttpFixture<T>(
+    opts: { literalSuffixAlias?: boolean },
+    fn: (ctx: {
+      base: string;
+      sdUrl: string;
+      sched: Scheduler;
+      events: string[];
+      primaryReqs: CapturedHttpReq[];
+      judgeReqs: CapturedHttpReq[];
+      permissiveReqs: CapturedHttpReq[];
+      sdSubmissions: Record<string, unknown>[];
+      sdIssuedJobIds: string[];
+      sdPolledJobIds: string[];
+      setJudgeGate: (gate: { arrived: () => void; onClose: () => void; release: Promise<void> } | null) => void;
+    }) => Promise<T>,
+  ): Promise<T> {
+    const tmp = mkdtempSync(join(tmpdir(), "ms-changec-http-"));
+    try {
+      mkdirSync(join(tmp, "recipes/t"), { recursive: true });
+      mkdirSync(join(tmp, "data"), { recursive: true });
+      const primaryReqs: CapturedHttpReq[] = [];
+      const judgeReqs: CapturedHttpReq[] = [];
+      const permissiveReqs: CapturedHttpReq[] = [];
+      const sdSubmissions: Record<string, unknown>[] = [];
+      const sdIssuedJobIds: string[] = [];
+      const sdPolledJobIds: string[] = [];
+      const events: string[] = [];
+      let judgeGate: { arrived: () => void; onClose: () => void; release: Promise<void> } | null = null;
+      let primaryTurn = 0;
+
+      const primarySrv = createServer((req, res) => {
+        const chunks: Buffer[] = [];
+        req.on("data", (c) => chunks.push(c as Buffer));
+        req.on("end", () => {
+          const body = JSON.parse(Buffer.concat(chunks).toString("utf8")) as Record<string, unknown>;
+          primaryReqs.push({ url: req.url ?? "/", headers: { ...req.headers }, body });
+          primaryTurn++;
+          res.writeHead(200, { "Content-Type": "text/event-stream" });
+          if (primaryTurn === 1) {
+            res.write(
+              `data: ${JSON.stringify({
+                id: "p-turn-1",
+                object: "chat.completion.chunk",
+                created: 1,
+                model: "primary",
+                choices: [
+                  {
+                    index: 0,
+                    delta: {
+                      role: "assistant",
+                      tool_calls: [{ index: 0, id: "call_img_1", type: "function", function: { name: "generate_image", arguments: '{"prompt":' } }],
+                    },
+                  },
+                ],
+              })}\n\n`,
+            );
+            res.write(
+              `data: ${JSON.stringify({
+                id: "p-turn-1",
+                object: "chat.completion.chunk",
+                created: 1,
+                model: "primary",
+                choices: [{ index: 0, delta: { tool_calls: [{ index: 0, function: { arguments: '"red fox"}' } }] }, finish_reason: "tool_calls" }],
+              })}\n\n`,
+            );
+          } else {
+            res.write(
+              `data: ${JSON.stringify({
+                id: `p-turn-${primaryTurn}`,
+                object: "chat.completion.chunk",
+                created: 2,
+                model: "primary",
+                choices: [{ index: 0, delta: { role: "assistant", content: "Rendered fox verified." }, finish_reason: "stop" }],
+              })}\n\n`,
+            );
+          }
+          res.write("data: [DONE]\n\n");
+          res.end();
+        });
+      });
+
+      const judgeSrv = createServer((req, res) => {
+        const chunks: Buffer[] = [];
+        req.on("data", (c) => chunks.push(c as Buffer));
+        req.on("end", () => {
+          const body = JSON.parse(Buffer.concat(chunks).toString("utf8")) as Record<string, unknown>;
+          judgeReqs.push({ url: req.url ?? "/", headers: { ...req.headers }, body });
+          // Strict HTTP server: accepts only its configured model ID "judge".
+          if (body.model !== "judge") {
+            res.writeHead(400, { "Content-Type": "application/json" });
+            return void res.end(JSON.stringify({ error: { message: `unexpected model "${String(body.model)}"` } }));
+          }
+          const gate = judgeGate;
+          if (gate) {
+            res.on("close", () => {
+              if (!res.writableEnded) gate.onClose();
+            });
+            gate.arrived();
+            void gate.release.then(() => {
+              if (res.destroyed || res.writableEnded) return;
+              res.writeHead(200, { "Content-Type": "application/json" });
+              res.end(
+                JSON.stringify({
+                  id: "j-gated",
+                  object: "chat.completion",
+                  created: 3,
+                  model: "judge",
+                  choices: [{ index: 0, message: { role: "assistant", content: "approved" }, finish_reason: "stop" }],
+                }),
+              );
+            });
+            return;
+          }
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(
+            JSON.stringify({
+              id: "j-1",
+              object: "chat.completion",
+              created: 3,
+              model: "judge",
+              choices: [{ index: 0, message: { role: "assistant", content: "looks sharp" }, finish_reason: "stop" }],
+            }),
+          );
+        });
+      });
+
+      const permissiveSrv = createServer((req, res) => {
+        const chunks: Buffer[] = [];
+        req.on("data", (c) => chunks.push(c as Buffer));
+        req.on("end", () => {
+          const body = JSON.parse(Buffer.concat(chunks).toString("utf8")) as Record<string, unknown>;
+          permissiveReqs.push({ url: req.url ?? "/", headers: { ...req.headers }, body });
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(
+            JSON.stringify({
+              id: "perm-1",
+              object: "chat.completion",
+              created: 4,
+              model: String(body.model ?? ""),
+              choices: [{ index: 0, message: { role: "assistant", content: "literal-ok" }, finish_reason: "stop" }],
+            }),
+          );
+        });
+      });
+
+      let sdJobSeq = 0;
+      const sdJobs = new Map<string, Record<string, unknown>>();
+      const sdSrv = createServer((req, res) => {
+        const chunks: Buffer[] = [];
+        req.on("data", (c) => chunks.push(c as Buffer));
+        req.on("end", () => {
+          if (req.method === "GET" && req.url === "/sdcpp/v1/models/status") {
+            res.writeHead(200, { "Content-Type": "application/json" });
+            return void res.end(JSON.stringify({ loaded: true }));
+          }
+          if (req.method === "POST" && req.url === "/sdcpp/v1/img_gen") {
+            const body = JSON.parse(Buffer.concat(chunks).toString("utf8")) as Record<string, unknown>;
+            sdSubmissions.push(body);
+            const id = `sd-job-${++sdJobSeq}`;
+            sdIssuedJobIds.push(id);
+            const payload = Buffer.from(`PNG:${String(body.prompt ?? "")}:${String(body.seed ?? "")}`);
+            sdJobs.set(id, {
+              id,
+              status: "completed",
+              result: { images: [{ index: 0, b64_json: payload.toString("base64") }] },
+              error: null,
+            });
+            res.writeHead(200, { "Content-Type": "application/json" });
+            return void res.end(JSON.stringify({ id }));
+          }
+          const jobMatch = req.method === "GET" ? /^\/sdcpp\/v1\/jobs\/([^/]+)$/.exec(req.url ?? "") : null;
+          if (jobMatch) {
+            let jobId: string;
+            try {
+              jobId = decodeURIComponent(jobMatch[1]!);
+            } catch {
+              res.writeHead(400, { "Content-Type": "application/json" });
+              return void res.end(JSON.stringify({ error: { message: "malformed job id" } }));
+            }
+            const job = jobId && jobId !== "undefined" ? sdJobs.get(jobId) : undefined;
+            if (!job) {
+              res.writeHead(404, { "Content-Type": "application/json" });
+              return void res.end(JSON.stringify({ error: { message: `unknown job "${jobId}"` } }));
+            }
+            sdPolledJobIds.push(jobId);
+            res.writeHead(200, { "Content-Type": "application/json" });
+            return void res.end(JSON.stringify(job));
+          }
+          res.writeHead(404, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: { message: "not found" } }));
+        });
+      });
+
+      await Promise.all([
+        new Promise<void>((r) => primarySrv.listen(0, "127.0.0.1", r)),
+        new Promise<void>((r) => judgeSrv.listen(0, "127.0.0.1", r)),
+        new Promise<void>((r) => permissiveSrv.listen(0, "127.0.0.1", r)),
+        new Promise<void>((r) => sdSrv.listen(0, "127.0.0.1", r)),
+      ]);
+      const pUrl = `http://127.0.0.1:${(primarySrv.address() as AddressInfo).port}`;
+      const jUrl = `http://127.0.0.1:${(judgeSrv.address() as AddressInfo).port}`;
+      const permUrl = `http://127.0.0.1:${(permissiveSrv.address() as AddressInfo).port}`;
+      const sdUrl = `http://127.0.0.1:${(sdSrv.address() as AddressInfo).port}`;
+
+      writeFileSync(
+        join(tmp, "recipes/t/http-chat.json"),
+        JSON.stringify({
+          adapter: "http",
+          binary: "fake-http",
+          command: ["--port", "{port}"],
+          health: { path: "/health", expectStatus: 200 },
+          protocols: ["openai-chat"],
+        }),
+      );
+      writeFileSync(
+        join(tmp, "recipes/t/sd.json"),
+        JSON.stringify({
+          adapter: "sd-recipe",
+          sdRecipe: "demo",
+          files: { diffusion_model: "/tmp/sd.safetensors" },
+          sample: { steps: 4 },
+          limits: { maxPixels: 1_048_576, maxInputImages: 1 },
+          modes: ["generate"],
+          enhancer: { family: null, default: false },
+        }),
+      );
+      writeFileSync(
+        join(tmp, "recipes/t/audio.json"),
+        JSON.stringify({
+          adapter: "llama",
+          name: "Aux Audio",
+          files: { model: "/tmp/lfm3.gguf" },
+          context: 4096,
+        }),
+      );
+
+      const cfg = parseHostConfig(
+        {
+          schemaVersion: 2,
+          dataRoot: "data",
+          modelsDir: "models",
+          recipeDirs: ["recipes"],
+          binaries: { llama: "/usr/bin/llama-server", sd: "/usr/bin/sd-server", "fake-http": "/usr/bin/fake-http" },
+          isolation: { mode: "direct" },
+          devices: {
+            gpu0: { kind: "gpu", uuid: "GPU-0", reserveMiB: 500, freedMs: 500, freeMs: 0, idleUnloadMs: 0 },
+            gpu1: {
+              kind: "gpu",
+              uuid: "GPU-1",
+              sharing: "budget",
+              capacityMiB: 12_000,
+              reserveMiB: 500,
+              home: "aux",
+              freedMs: 500,
+              freeMs: 0,
+              idleUnloadMs: 0,
+            },
+          },
+          policy: {
+            exclusivity: { mode: "per-device", onConflict: "reject", idleReleaseMs: 60_000, exemptClients: ["modelctl"] },
+            scheduler: {
+              holdMs: 50,
+              holdRemoteMs: 500,
+              overlapRemotePrewarm: false,
+              maxStreak: { interactive: 8, batch: 32 },
+              chatLingerMs: 5_000,
+              idleReturnMs: 90_000,
+              pollBackoffMs: [5, 10],
+            },
+          },
+          runtimes: {
+            "sd-main": { adapter: "sd", binary: "sd", devices: ["gpu0"], backend: "cuda0" },
+            aux: { adapter: "llama-router", binary: "llama", devices: { gpu1: { sharing: "budget", memMiB: 500 } } },
+          },
+          enable: {
+            primary: { recipe: "t/http-chat", devices: ["gpu0"] },
+            judge: { recipe: "t/http-chat", devices: { gpu0: { sharing: "exclusive" }, gpu1: { sharing: "budget", memMiB: 7_000 } } },
+            ...(opts.literalSuffixAlias ? { "judge-literal": { recipe: "t/http-chat", devices: ["gpu0"] } } : {}),
+            "demo-sd": { recipe: "t/sd", runtime: "sd-main" },
+            lfm3: { recipe: "t/audio", runtime: "aux", residency: "pinned", memMiB: 4_000, capabilities: { chat: false } },
+          },
+          endpoints: {
+            openai: {
+              chat: {
+                primary: "primary",
+                judge: "judge",
+                ...(opts.literalSuffixAlias ? { "judge:interactive": "judge-literal" } : {}),
+              },
+              images: { sd: "demo-sd" },
+            },
+          },
+        },
+        join(tmp, "host.json"),
+        { rootDir: tmp },
+      );
+
+      const running = new Map<string, Instance>();
+      const urlForKey: Record<string, string> = {
+        "http:primary": pUrl,
+        "http:judge": jUrl,
+        "http:judge-literal": permUrl,
+        "runtime:sd-main": sdUrl,
+        "runtime:aux": "http://127.0.0.1:1",
+      };
+      const gpu1BudgetMiB: Record<string, number> = { "runtime:aux": 4_500, "http:judge": 7_000 };
+      const fakeEngines: EngineManager = {
+        async start(key): Promise<Instance> {
+          events.push(`start:${key}`);
+          const kind = key === "runtime:sd-main" ? "sd" : key === "runtime:aux" ? "llama-router" : "http";
+          const devices = key === "runtime:aux" ? ["gpu1"] : key === "http:judge" ? ["gpu0", "gpu1"] : ["gpu0"];
+          const inst: Instance = {
+            key,
+            kind,
+            targetId: key.slice(key.indexOf(":") + 1),
+            devices,
+            baseUrl: urlForKey[key]!,
+            headers: {},
+            proc: { name: key, pid: 7000 + events.length, startTime: "1", cmd: [key], startedAt: Date.now() },
+            exited: new Promise<string>(() => {}),
+            dirtySlots: new Set(),
+          };
+          running.set(key, inst);
+          return inst;
+        },
+        async stop(inst) {
+          events.push(`stop:${inst.key}`);
+          running.delete(inst.key);
+        },
+        async saveState() {
+          return { tokens: 0, skipped: true };
+        },
+        async restoreState() {
+          return 0;
+        },
+        async unloadModel(inst, modelId) {
+          events.push(`unload:${inst.key}:${modelId}`);
+        },
+        async warmPageCache() {},
+        async runCli() {
+          return { outputs: {}, durationMs: 1 };
+        },
+        async memory(device, own) {
+          if (device.id === "gpu1") {
+            const totalMiB = (device.capacityMiB ?? 12_000) + device.reserveMiB;
+            let usedMiB = 0;
+            for (const key of running.keys()) usedMiB += gpu1BudgetMiB[key] ?? 0;
+            const ownList = Array.isArray(own) ? own : own ? [own] : [];
+            return {
+              usedMiB,
+              totalMiB,
+              freeMiB: Math.max(0, totalMiB - usedMiB),
+              foreignPids: [],
+              ownPids: ownList.filter((i) => running.has(i.key)).map((i) => i.proc.pid),
+            };
+          }
+          return { usedMiB: 0, totalMiB: 24_000, freeMiB: 24_000, ownPids: [], foreignPids: [] };
+        },
+      };
+
+      const clock = 10_000;
+      const unavailable = new Map<string, string>();
+      const store = new Store(join(tmp, "data/state.sqlite"));
+      const blobs = new Blobs(join(tmp, "data/blobs"));
+      const sched = new Scheduler(cfg, fakeEngines, noopLog, unavailable, () => clock);
+      sched.start();
+      const gateway = new Gateway(cfg, sched, noopLog, unavailable);
+      const audio = new Audio(cfg, sched, noopLog, unavailable);
+      const tasks = new Tasks(cfg, store, blobs, fakeEngines, sched, noopLog, unavailable);
+      const images = new Images(cfg, tasks, blobs, unavailable, noopLog);
+      const server = createHttpServer({
+        cfg,
+        scheduler: sched,
+        gateway,
+        audio,
+        images,
+        tasks,
+        blobs,
+        unavailable,
+        log: noopLog,
+        shutdown: () => {},
+        status: () => sched.status(),
+      });
+      await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+      const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+
+      try {
+        await waitUntil(() => running.has("runtime:aux"), 1500, "aux boot on gpu1");
+        return await fn({
+          base,
+          sdUrl,
+          sched,
+          events,
+          primaryReqs,
+          judgeReqs,
+          permissiveReqs,
+          sdSubmissions,
+          sdIssuedJobIds,
+          sdPolledJobIds,
+          setJudgeGate: (g) => {
+            judgeGate = g;
+          },
+        });
+      } finally {
+        judgeGate = null;
+        server.closeAllConnections?.();
+        server.close();
+        primarySrv.closeAllConnections?.();
+        primarySrv.close();
+        judgeSrv.closeAllConnections?.();
+        judgeSrv.close();
+        permissiveSrv.closeAllConnections?.();
+        permissiveSrv.close();
+        sdSrv.closeAllConnections?.();
+        sdSrv.close();
+        try {
+          await withTimeout(tasks.shutdown(), 3000, "tasks shutdown");
+        } finally {
+          store.close();
+        }
+      }
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  }
+
+  it("runs real-HTTP P -> I -> P with exact counts, preserves conversation/payload integrity without injecting llama fields, and serves strict non-streaming J", async () => {
+    await withChangeCHttpFixture(
+      {},
+      async ({ base, sdUrl, sched, events, primaryReqs, judgeReqs, sdSubmissions, sdIssuedJobIds, sdPolledJobIds }) => {
+        const tools = [
+          {
+            type: "function",
+            function: {
+              name: "generate_image",
+              description: "Render an image",
+              parameters: { type: "object", properties: { prompt: { type: "string" } }, required: ["prompt"] },
+            },
+          },
+        ];
+        const prefixMessages = [
+          { role: "system", content: "You are a coding harness." },
+          { role: "user", content: "Generate an image of a red fox and inspect it." },
+        ];
+
+        // 1. Stream turn 1 on HTTP primary P -> reconstruct fragmented tool call deltas and finish_reason.
+        const r1 = await fetch(`${base}/v1/chat/completions`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "X-Client-Id": "harness", "X-Session-Id": "sess-main" },
+          body: JSON.stringify({
+            model: "primary",
+            stream: true,
+            temperature: 0.2,
+            metadata: { turn: 1 },
+            tools,
+            messages: prefixMessages,
+          }),
+          signal: AbortSignal.timeout(5000),
+        });
+        assert.equal(r1.status, 200);
+        const parsed1 = parseStreamedToolCall(await r1.text());
+        assert.equal(parsed1.finishReason, "tool_calls");
+        assert.equal(parsed1.toolCalls.length, 1);
+        const toolCall = parsed1.toolCalls[0]!;
+        assert.equal(toolCall.id, "call_img_1");
+        assert.equal(toolCall.type, "function");
+        assert.equal(toolCall.function.name, "generate_image");
+        assert.equal(toolCall.function.arguments, '{"prompt":"red fox"}');
+        const toolArgs = JSON.parse(toolCall.function.arguments) as { prompt?: unknown };
+        assert.equal(toolArgs.prompt, "red fox");
+
+        // Primary lease is released before waiting on I, and lastChat records toolCalls: true.
+        const gpu0AfterP1 = sched.status().devices.find((d) => d.device === "gpu0")!;
+        assert.equal(gpu0AfterP1.running.length, 0);
+        assert.equal(gpu0AfterP1.lastChat?.key, "http:primary");
+        assert.equal(gpu0AfterP1.lastChat?.toolCalls, true);
+
+        // 2. Submit interactive durable SD task using the reconstructed prompt and deterministic seed.
+        const sub = await fetch(`${base}/api/tasks`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "X-Client-Id": "harness" },
+          body: JSON.stringify({
+            kind: "sd",
+            idempotencyKey: "changec-render-1",
+            recipe: "demo-sd",
+            prompt: toolArgs.prompt,
+            seed: 7,
+            width: 512,
+            height: 512,
+            priority: "interactive",
+            sessionId: "sess-main",
+          }),
+          signal: AbortSignal.timeout(5000),
+        });
+        assert.equal(sub.status, 202);
+        const taskCreated = (await sub.json()) as { id: string };
+        const waited = (await (
+          await fetch(`${base}/api/tasks/${taskCreated.id}/wait?timeoutMs=5000`, {
+            headers: { "X-Client-Id": "harness" },
+            signal: AbortSignal.timeout(6000),
+          })
+        ).json()) as { state: string; result: { images: { blob: string; seed: number }[] } };
+        assert.equal(waited.state, "committed");
+
+        // Verify faithful SD upstream protocol: exact prompt & seed received, issued job ID polled, bogus IDs rejected.
+        assert.equal(sdSubmissions.length, 1);
+        assert.equal(sdSubmissions[0]!.prompt, "red fox");
+        assert.equal(sdSubmissions[0]!.seed, 7);
+        assert.deepEqual(sdIssuedJobIds, ["sd-job-1"]);
+        assert.ok(sdPolledJobIds.includes("sd-job-1"), "real SD client must poll the issued job ID");
+        assert.equal((await fetch(`${sdUrl}/sdcpp/v1/jobs/undefined`, { signal: AbortSignal.timeout(2000) })).status, 404);
+        assert.equal((await fetch(`${sdUrl}/sdcpp/v1/jobs/no-such-job`, { signal: AbortSignal.timeout(2000) })).status, 404);
+        assert.equal((await fetch(`${sdUrl}/sdcpp/v1/jobs/sd-job-1`, { method: "POST", signal: AbortSignal.timeout(2000) })).status, 404);
+
+        const committedImg = waited.result.images[0]!;
+        assert.equal(committedImg.seed, 7);
+        const blobRes = await fetch(`${base}/api/blobs/${committedImg.blob}`, {
+          headers: { "X-Client-Id": "harness" },
+          signal: AbortSignal.timeout(5000),
+        });
+        assert.equal(blobRes.status, 200);
+        assert.equal(await blobRes.text(), "PNG:red fox:7");
+        const ackRes = await fetch(`${base}/api/tasks/${taskCreated.id}/ack`, {
+          method: "POST",
+          headers: { "X-Client-Id": "harness" },
+          signal: AbortSignal.timeout(5000),
+        });
+        assert.equal(ackRes.status, 200);
+
+        // Fresh HTTP session must not set an eager marker or prematurely restart P after durable task completion.
+        sched.pump();
+        await new Promise((r) => setImmediate(r));
+        const gpu0AfterI = sched.status().devices.find((d) => d.device === "gpu0")!;
+        assert.equal(gpu0AfterI.eager, null, "fresh HTTP session must not set eager return marker");
+        assert.equal(gpu0AfterI.current, "runtime:sd-main", "HTTP P must not prematurely restart after session-bearing I");
+        assert.equal(gpu0AfterI.lastChat?.key, "http:primary");
+        assert.equal(events.filter((e) => e === "start:http:primary").length, 1);
+
+        // 3. Resume primary P with the reconstructed assistant tool call and committed task result.
+        const resumedMessages = [
+          ...prefixMessages,
+          { role: "assistant", content: "", tool_calls: [toolCall] },
+          { role: "tool", tool_call_id: toolCall.id, content: JSON.stringify({ blob: committedImg.blob, seed: committedImg.seed }) },
+        ];
+        const r2 = await fetch(`${base}/v1/chat/completions`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "X-Client-Id": "harness", "X-Session-Id": "sess-main" },
+          body: JSON.stringify({
+            model: "primary",
+            stream: true,
+            temperature: 0.2,
+            metadata: { turn: 2 },
+            tools,
+            messages: resumedMessages,
+          }),
+          signal: AbortSignal.timeout(5000),
+        });
+        assert.equal(r2.status, 200);
+        assert.match(await r2.text(), /Rendered fox verified/);
+
+        // Exact short-path P -> I -> P transition sequence and counts before teardown (aux booted first on gpu1).
+        assert.deepEqual(events, [
+          "start:runtime:aux",
+          "start:http:primary",
+          "stop:http:primary",
+          "start:runtime:sd-main",
+          "stop:runtime:sd-main",
+          "start:http:primary",
+        ]);
+
+        // Verify captured upstream payloads and headers on P (both turns) against independent expected values.
+        assert.equal(primaryReqs.length, 2);
+        for (const req of primaryReqs) {
+          assert.equal(req.body.model, "primary");
+          assert.equal(req.body.stream, true);
+          assert.equal(req.body.temperature, 0.2);
+          assert.deepEqual(req.body.tools, tools);
+          assert.equal("id_slot" in req.body, false, "must not inject id_slot into generic HTTP chat");
+          assert.equal("cache_prompt" in req.body, false, "must not inject cache_prompt into generic HTTP chat");
+          assert.equal("x-session-id" in req.headers, false, "must not forward X-Session-Id to generic HTTP upstream");
+          assert.equal("x-client-id" in req.headers, false, "must not forward X-Client-Id to generic HTTP upstream");
+        }
+        assert.deepEqual(primaryReqs[0]!.body.messages, prefixMessages);
+        assert.deepEqual((primaryReqs[1]!.body.messages as unknown[]).slice(0, 2), prefixMessages);
+        assert.deepEqual(primaryReqs[1]!.body.messages, [
+          ...prefixMessages,
+          {
+            role: "assistant",
+            content: "",
+            tool_calls: [{ id: "call_img_1", type: "function", function: { name: "generate_image", arguments: '{"prompt":"red fox"}' } }],
+          },
+          { role: "tool", tool_call_id: "call_img_1", content: JSON.stringify({ blob: committedImg.blob, seed: 7 }) },
+        ]);
+        assert.deepEqual(primaryReqs[1]!.body.metadata, { turn: 2 });
+
+        // 4. Separate non-streaming multi-device judge J with X-Priority: interactive and distinct session.
+        const rJ = await fetch(`${base}/v1/chat/completions`, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "X-Client-Id": "harness",
+            "X-Session-Id": "sess-judge",
+            "X-Priority": "interactive",
+          },
+          body: JSON.stringify({
+            model: "judge",
+            stream: false,
+            temperature: 0,
+            messages: [{ role: "user", content: `Inspect blob ${committedImg.blob}` }],
+          }),
+          signal: AbortSignal.timeout(5000),
+        });
+        assert.equal(rJ.status, 200);
+        const jBody = (await rJ.json()) as { model: string; choices: [{ message: { content: string } }] };
+        assert.equal(jBody.model, "judge");
+        assert.equal(jBody.choices[0].message.content, "looks sharp");
+        assert.equal(judgeReqs.length, 1);
+        assert.equal(judgeReqs[0]!.body.model, "judge");
+        assert.equal(judgeReqs[0]!.body.stream, false);
+        assert.equal("id_slot" in judgeReqs[0]!.body, false);
+        assert.equal("cache_prompt" in judgeReqs[0]!.body, false);
+        assert.equal("x-session-id" in judgeReqs[0]!.headers, false);
+        // Preferred chat model remains P, protected R undisturbed, 0 running leases.
+        assert.equal(sched.status().devices.find((d) => d.device === "gpu0")!.lastChat?.key, "http:primary");
+        assert.equal(events.filter((e) => e === "stop:runtime:aux" || e === "unload:runtime:aux:lfm3").length, 0);
+        assert.ok(sched.status().devices.every((d) => d.running.length === 0));
+      },
+    );
+  });
+
+  it("cancels gated multi-device judge cleanly on client abort, keeps preferred chat P and protected R, and allows subsequent acquisition", async () => {
+    await withChangeCHttpFixture({}, async ({ base, sched, events, setJudgeGate }) => {
+      // Establish P as preferred lastChat.
+      const rP = await fetch(`${base}/v1/chat/completions`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-Client-Id": "harness", "X-Session-Id": "sess-cancel" },
+        body: JSON.stringify({ model: "primary", stream: true, messages: [{ role: "user", content: "hi" }] }),
+        signal: AbortSignal.timeout(5000),
+      });
+      assert.equal(rP.status, 200);
+      await rP.text();
+      assert.equal(sched.status().devices.find((d) => d.device === "gpu0")!.lastChat?.key, "http:primary");
+
+      let resolveArrived!: () => void;
+      const arrived = new Promise<void>((r) => (resolveArrived = r));
+      let resolveUpstreamClosed!: () => void;
+      const upstreamClosed = new Promise<void>((r) => (resolveUpstreamClosed = r));
+      let releaseGate!: () => void;
+      const gatePromise = new Promise<void>((r) => (releaseGate = r));
+      setJudgeGate({ arrived: resolveArrived, onClose: resolveUpstreamClosed, release: gatePromise });
+
+      const ac = new AbortController();
+      try {
+        const reqP = fetch(`${base}/v1/chat/completions`, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "X-Client-Id": "harness",
+            "X-Session-Id": "sess-judge-cancel",
+            "X-Priority": "interactive",
+          },
+          body: JSON.stringify({ model: "judge", stream: false, messages: [{ role: "user", content: "judge slow" }] }),
+          signal: ac.signal,
+        });
+        reqP.catch(() => {});
+
+        await withTimeout(arrived, 1500, "judge arrival");
+        // Both gpu0 and gpu1 hold active running leases for http:judge while gated.
+        assert.ok(sched.status().devices.find((d) => d.device === "gpu0")!.running.some((r) => r.key === "http:judge"));
+        assert.ok(sched.status().devices.find((d) => d.device === "gpu1")!.running.some((r) => r.key === "http:judge"));
+
+        // Abort client while judge upstream response remains gated!
+        ac.abort();
+        await assert.rejects(reqP, (e: unknown) => e instanceof Error && e.name === "AbortError");
+
+        // Upstream socket must close AND both device leases must clear while gate is STILL closed.
+        await withTimeout(upstreamClosed, 1500, "judge upstream close");
+        await waitUntil(() => sched.status().devices.every((d) => d.running.length === 0), 1500, "judge lease release while gated");
+        assert.equal(sched.status().devices.find((d) => d.device === "gpu0")!.lastChat?.key, "http:primary");
+        assert.equal(events.filter((e) => e === "stop:runtime:aux" || e === "unload:runtime:aux:lfm3").length, 0);
+      } finally {
+        ac.abort();
+        setJudgeGate(null);
+        releaseGate();
+      }
+
+      // Subsequent judge request acquires both resources cleanly, and P can resume afterwards.
+      const rJ2 = await fetch(`${base}/v1/chat/completions`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-Client-Id": "harness", "X-Priority": "interactive" },
+        body: JSON.stringify({ model: "judge", stream: false, messages: [{ role: "user", content: "retry" }] }),
+        signal: AbortSignal.timeout(5000),
+      });
+      assert.equal(rJ2.status, 200);
+      const rP2 = await fetch(`${base}/v1/chat/completions`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-Client-Id": "harness" },
+        body: JSON.stringify({ model: "primary", stream: true, messages: [{ role: "user", content: "resume" }] }),
+        signal: AbortSignal.timeout(5000),
+      });
+      assert.equal(rP2.status, 200);
+      await rP2.text();
+      assert.ok(sched.status().devices.every((d) => d.running.length === 0));
+    });
+  });
+
+  it("characterizes generic HTTP suffix forwarding, body priority forwarding, and literal published :interactive aliases", async () => {
+    // 1. Only "judge" published: judge:interactive resolves interactive locally, forwards suffix verbatim, strict 400 releases lease; body priority also forwards.
+    await withChangeCHttpFixture({ literalSuffixAlias: false }, async ({ base, sched, judgeReqs }) => {
+      const rP = await fetch(`${base}/v1/chat/completions`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-Client-Id": "harness" },
+        body: JSON.stringify({ model: "primary", stream: true, messages: [{ role: "user", content: "seed" }] }),
+        signal: AbortSignal.timeout(5000),
+      });
+      assert.equal(rP.status, 200);
+      await rP.text();
+
+      const rSuffix = await fetch(`${base}/v1/chat/completions`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-Client-Id": "harness" },
+        body: JSON.stringify({ model: "judge:interactive", stream: false, messages: [{ role: "user", content: "strict" }] }),
+        signal: AbortSignal.timeout(5000),
+      });
+      assert.equal(rSuffix.status, 400);
+      assert.equal(judgeReqs[0]!.body.model, "judge:interactive");
+      assert.ok(sched.status().devices.every((d) => d.running.length === 0), "strict 400 must release lease");
+      assert.equal(sched.status().devices.find((d) => d.device === "gpu0")!.lastChat?.key, "http:primary");
+
+      const rBodyPrio = await fetch(`${base}/v1/chat/completions`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-Client-Id": "harness" },
+        body: JSON.stringify({ model: "judge", priority: "interactive", stream: false, messages: [{ role: "user", content: "body-prio" }] }),
+        signal: AbortSignal.timeout(5000),
+      });
+      assert.equal(rBodyPrio.status, 200);
+      assert.equal(judgeReqs[1]!.body.model, "judge");
+      assert.equal(judgeReqs[1]!.body.priority, "interactive");
+      assert.equal(sched.status().devices.find((d) => d.device === "gpu0")!.lastChat?.key, "http:primary");
+    });
+
+    // 2. Literal published "judge:interactive" alias wins over suffix parsing and runs as exact chat binding.
+    await withChangeCHttpFixture({ literalSuffixAlias: true }, async ({ base, sched, permissiveReqs }) => {
+      const rLit = await fetch(`${base}/v1/chat/completions`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-Client-Id": "harness" },
+        body: JSON.stringify({ model: "judge:interactive", stream: false, messages: [{ role: "user", content: "exact" }] }),
+        signal: AbortSignal.timeout(5000),
+      });
+      assert.equal(rLit.status, 200);
+      assert.equal(permissiveReqs.length, 1);
+      assert.equal(permissiveReqs[0]!.body.model, "judge:interactive");
+      assert.equal(sched.status().devices.find((d) => d.device === "gpu0")!.lastChat?.key, "http:judge-literal");
+    });
+  });
+});

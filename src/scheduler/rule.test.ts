@@ -724,4 +724,52 @@ describe("decideCluster (pure scheduler rule)", () => {
     };
     assert.deepEqual(decideCluster(prewarmView, 100, policy), []);
   });
+
+  it("distinguishes interactive tool renders from batch linger after an HTTP tool-call turn and defers idle return until idleReturnMs", () => {
+    const afterToolCall = () => ({
+      gpu0: dev("gpu0", {
+        current: "http:primary",
+        idleSince: 10_000,
+        lastChat: { key: "http:primary", endedAt: 10_000, toolCalls: true },
+        returnTarget: { key: "http:primary", devices: ["gpu0"] },
+      }),
+    });
+
+    // Conflicting batch work respects chatLingerMs (5000 ms).
+    const batchDuringLinger = decideCluster(
+      { devices: afterToolCall(), tasks: [task("sd-batch", { key: "runtime:sd-main", devices: ["gpu0"], cls: "batch" })] },
+      12_000,
+      policy,
+    );
+    assert.deepEqual(batchDuringLinger, [{ do: "wait", devices: ["gpu0"], until: 15_000, reason: "chat linger after a tool call" }]);
+    const batchAfterLinger = decideCluster(
+      { devices: afterToolCall(), tasks: [task("sd-batch", { key: "runtime:sd-main", devices: ["gpu0"], cls: "batch" })] },
+      15_000,
+      policy,
+    );
+    assert.deepEqual(batchAfterLinger, [{ do: "switch", key: "runtime:sd-main", devices: ["gpu0"], reason: "ready batch task" }]);
+
+    // Equivalent interactive image tool request switches immediately without batch linger.
+    const interactiveImmediate = decideCluster(
+      { devices: afterToolCall(), tasks: [task("sd-int", { key: "runtime:sd-main", devices: ["gpu0"], cls: "interactive" })] },
+      12_000,
+      policy,
+    );
+    assert.deepEqual(interactiveImmediate, [{ do: "switch", key: "runtime:sd-main", devices: ["gpu0"], reason: "ready interactive task" }]);
+
+    // No next request yet after I finishes: wait until idleReturnMs, then return to http:primary.
+    const idleOnSd: ClusterView = {
+      devices: {
+        gpu0: dev("gpu0", {
+          current: "runtime:sd-main",
+          idleSince: 20_000,
+          lastChat: { key: "http:primary", endedAt: 10_000, toolCalls: true },
+          returnTarget: { key: "http:primary", devices: ["gpu0"] },
+        }),
+      },
+      tasks: [],
+    };
+    assert.deepEqual(decideCluster(idleOnSd, 50_000, policy), [{ do: "wait", devices: ["gpu0"], until: 110_000, reason: "idle" }]);
+    assert.deepEqual(decideCluster(idleOnSd, 110_000, policy), [{ do: "switch", key: "http:primary", devices: ["gpu0"], reason: "idle return" }]);
+  });
 });

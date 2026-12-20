@@ -1,4 +1,7 @@
 import assert from "node:assert/strict";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { describe, it } from "node:test";
 import { parseHostConfig } from "../config/loader.ts";
 import { repoRoot } from "../config/paths.ts";
@@ -1394,5 +1397,500 @@ describe("Scheduler runtime (multi-device, exclusivity, CLI, prewarm, watchdogs)
       sdLease?.release();
       await sched.shutdown();
     }
+  });
+});
+
+describe("Change C: HTTP coding -> SD image -> multi-device judge switching contract", () => {
+  async function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {
+    let timer: NodeJS.Timeout | undefined;
+    try {
+      return await Promise.race([
+        promise,
+        new Promise<never>((_, rej) => {
+          timer = setTimeout(() => rej(new Error(`timed out after ${ms} ms waiting for ${label}`)), ms);
+        }),
+      ]);
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }
+
+  async function waitUntil(pred: () => boolean, ms: number, label: string): Promise<void> {
+    const deadline = Date.now() + ms;
+    while (!pred()) {
+      if (Date.now() >= deadline) throw new Error(`timed out waiting for ${label}`);
+      await new Promise((r) => setTimeout(r, 5));
+    }
+  }
+
+  async function grantBounded(
+    handle: ReturnType<Scheduler["enqueue"]>,
+    label: string,
+    ms = 1500,
+  ): Promise<Awaited<ReturnType<Scheduler["enqueue"]>["granted"]>> {
+    try {
+      return await withTimeout(handle.granted, ms, label);
+    } catch (err) {
+      handle.cancel(`bounded test timeout: ${label}`);
+      handle.granted.then((lease) => lease.release(), () => {});
+      throw err;
+    }
+  }
+
+  async function withAcquiredLease<T>(
+    sched: Scheduler,
+    spec: Parameters<Scheduler["enqueue"]>[0],
+    label: string,
+    fn: (lease: Awaited<ReturnType<Scheduler["enqueue"]>["granted"]>) => Promise<T> | T,
+    opts?: { ms?: number; release?: Parameters<Awaited<ReturnType<Scheduler["enqueue"]>["granted"]>["release"]>[0] },
+  ): Promise<T> {
+    const lease = await grantBounded(sched.enqueue(spec), label, opts?.ms);
+    let released = false;
+    try {
+      const out = await fn(lease);
+      lease.release(opts?.release);
+      released = true;
+      return out;
+    } finally {
+      if (!released) lease.release();
+    }
+  }
+
+  async function expectRejectedBounded(
+    handle: ReturnType<Scheduler["enqueue"]>,
+    check: (e: unknown) => boolean,
+    label: string,
+    ms = 1000,
+  ): Promise<void> {
+    let outcome: { ok: true; lease: Awaited<ReturnType<Scheduler["enqueue"]>["granted"]> } | { ok: false; err: unknown };
+    try {
+      const lease = await withTimeout(handle.granted, ms, `expected rejection (${label})`);
+      outcome = { ok: true, lease };
+    } catch (err) {
+      if (err instanceof Error && err.message.startsWith("timed out after ")) {
+        handle.cancel(`bounded test timeout: ${label}`);
+        handle.granted.then((lease) => lease.release(), () => {});
+        throw err;
+      }
+      outcome = { ok: false, err };
+    }
+    if (outcome.ok) {
+      outcome.lease.release();
+      assert.fail(`expected rejection for ${label}, but lease was granted for ${outcome.lease.instance?.key ?? "unknown"}`);
+    }
+    assert.ok(
+      check(outcome.err),
+      `unexpected rejection for ${label}: ${outcome.err instanceof Error ? outcome.err.message : String(outcome.err)}`,
+    );
+  }
+
+  async function withSwitchingFixture<T>(
+    opts: {
+      withPinnedAux?: boolean;
+      chatLingerMs?: number;
+      idleReturnMs?: number;
+      exclusivityMode?: "single-client" | "per-device";
+    },
+    fn: (ctx: {
+      cfg: ResolvedConfig;
+      engines: FakeEngines;
+      sched: Scheduler;
+      advance: (ms: number) => void;
+    }) => Promise<T>,
+  ): Promise<T> {
+    const tmp = mkdtempSync(join(tmpdir(), "ms-changec-sched-"));
+    try {
+      mkdirSync(join(tmp, "recipes/t"), { recursive: true });
+      writeFileSync(
+        join(tmp, "recipes/t/http-chat.json"),
+        JSON.stringify({
+          adapter: "http",
+          binary: "fake-http",
+          command: ["--port", "{port}"],
+          health: { path: "/health", expectStatus: 200 },
+          protocols: ["openai-chat"],
+        }),
+      );
+      const withAux = opts.withPinnedAux ?? true;
+      const cfg = parseHostConfig(
+        {
+          schemaVersion: 2,
+          dataRoot: join(tmp, "data"),
+          modelsDir: "models",
+          recipeDirs: [join(tmp, "recipes"), join(repoRoot, "recipes")],
+          binaries: { llama: "/usr/bin/llama-server", sd: "/usr/bin/sd-server", "fake-http": "/usr/bin/fake-http" },
+          isolation: { mode: "direct" },
+          devices: {
+            gpu0: { kind: "gpu", uuid: "GPU-0", reserveMiB: 500, freedMs: 500, freeMs: 0, idleUnloadMs: 0 },
+            gpu1: {
+              kind: "gpu",
+              uuid: "GPU-1",
+              sharing: "budget",
+              capacityMiB: 12_000,
+              reserveMiB: 500,
+              ...(withAux ? { home: "aux" } : {}),
+              freedMs: 500,
+              freeMs: 0,
+              idleUnloadMs: 0,
+            },
+          },
+          policy: {
+            exclusivity: { mode: opts.exclusivityMode ?? "per-device", onConflict: "reject", idleReleaseMs: 60_000, exemptClients: ["modelctl"] },
+            scheduler: {
+              holdMs: 50,
+              holdRemoteMs: 500,
+              overlapRemotePrewarm: false,
+              maxStreak: { interactive: 8, batch: 32 },
+              chatLingerMs: opts.chatLingerMs ?? 5_000,
+              idleReturnMs: opts.idleReturnMs ?? 90_000,
+              pollBackoffMs: [5, 10],
+            },
+          },
+          runtimes: {
+            "sd-main": { adapter: "sd", binary: "sd", devices: ["gpu0"], backend: "cuda0" },
+            ...(withAux ? { aux: { adapter: "llama-router", binary: "llama", devices: { gpu1: { sharing: "budget", memMiB: 500 } } } } : {}),
+          },
+          enable: {
+            primary: { recipe: "t/http-chat", devices: ["gpu0"] },
+            judge: { recipe: "t/http-chat", devices: { gpu0: { sharing: "exclusive" }, gpu1: { sharing: "budget", memMiB: 7_000 } } },
+            "judge-big": { recipe: "t/http-chat", devices: { gpu0: { sharing: "exclusive" }, gpu1: { sharing: "budget", memMiB: 8_000 } } },
+            "solo-llama": { recipe: "llm/qwen3.8-27b", devices: ["gpu0"], slots: { count: 1, persist: "none" } },
+            "demo-sd": { recipe: "sd/qwen-image-21", runtime: "sd-main" },
+            ...(withAux ? { lfm3: { recipe: "audio/lfm3-audio", runtime: "aux", residency: "pinned", memMiB: 4_000 } } : {}),
+          },
+          endpoints: {
+            openai: {
+              chat: { primary: "primary", judge: "judge", "judge-big": "judge-big", solo: "solo-llama" },
+              images: { sd: "demo-sd" },
+            },
+          },
+        },
+        join(tmp, "host.json"),
+        { rootDir: tmp },
+      );
+
+      // Consistent live headroom on budgeted gpu1 derived from currently running engines.
+      const gpu1BudgetMiB: Record<string, number> = {
+        "runtime:aux": 4_500, // 500 MiB router runtime + 4,000 MiB static-pinned lfm3
+        "http:judge": 7_000,
+        "http:judge-big": 8_000,
+      };
+      const engines = new FakeEngines(cfg);
+      const baseMemory = engines.memory.bind(engines);
+      engines.memory = async (device, own) => {
+        if (device.id === "gpu1") {
+          const totalMiB = (device.capacityMiB ?? 12_000) + device.reserveMiB;
+          let usedMiB = 0;
+          for (const key of engines.running.keys()) usedMiB += gpu1BudgetMiB[key] ?? 0;
+          const ownList = Array.isArray(own) ? own : own ? [own] : [];
+          return {
+            usedMiB,
+            totalMiB,
+            freeMiB: Math.max(0, totalMiB - usedMiB),
+            foreignPids: [],
+            ownPids: ownList.filter((i) => engines.running.has(i.key)).map((i) => i.proc.pid),
+          };
+        }
+        return baseMemory(device, own);
+      };
+
+      let clock = 10_000;
+      const sched = new Scheduler(cfg, engines, noopLog, new Map(), () => clock);
+      sched.start();
+      try {
+        if (withAux) await waitUntil(() => engines.running.has("runtime:aux"), 1500, "aux boot on gpu1");
+        return await fn({
+          cfg,
+          engines,
+          sched,
+          advance: (ms: number) => {
+            clock += ms;
+          },
+        });
+      } finally {
+        await sched.shutdown();
+      }
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  }
+
+  it("executes full P -> I -> J -> I -> P with exact start/stop counts, atomic multi-device J, protected R, and different-client exclusivity", async () => {
+    await withSwitchingFixture({ withPinnedAux: true }, async ({ engines, sched }) => {
+      const origAux = engines.running.get("runtime:aux")!.inst;
+      const count = (ev: string) => engines.events.filter((e) => e === ev).length;
+
+      // 1. Primary HTTP chat P runs on exclusive gpu0 and finishes with a tool call.
+      await withAcquiredLease(
+        sched,
+        { key: "http:primary", cls: "chat", client: "agent" },
+        "primary P1",
+        (p1) => {
+          assert.equal(p1.instance?.key, "http:primary");
+          // Different-client exclusivity control: another client is rejected while "agent" owns gpu0.
+          assert.throws(
+            () => sched.enqueue({ key: "http:primary", cls: "chat", client: "intruder" }),
+            (e: unknown) => e instanceof RejectedError && e.status === 503 && e.code === "resource_busy",
+          );
+        },
+        { release: { chat: { toolCalls: true } } },
+      );
+
+      // 2. First interactive durable render I1 on gpu0 (carries main HTTP sessionId).
+      await withAcquiredLease(
+        sched,
+        {
+          key: "runtime:sd-main",
+          groupKey: "demo-sd",
+          cls: "interactive",
+          client: "agent",
+          jobId: "render-1",
+          sessionId: "sess-http-main",
+        },
+        "render I1",
+        (i1) => {
+          assert.equal(i1.instance?.key, "runtime:sd-main");
+        },
+      );
+
+      // 3. Larger multi-device judge J (gpu0 exclusive + gpu1 budget 7000 MiB) runs beside pinned R (4500 MiB).
+      await withAcquiredLease(sched, { key: "http:judge", cls: "interactive", client: "agent" }, "judge J", (j) => {
+        assert.equal(j.instance?.key, "http:judge");
+        assert.deepEqual([...j.devices].sort(), ["gpu0", "gpu1"]);
+        const duringJ = sched.status().devices;
+        assert.ok(duringJ.find((d) => d.device === "gpu0")!.running.some((r) => r.key === "http:judge"));
+        assert.ok(duringJ.find((d) => d.device === "gpu1")!.running.some((r) => r.key === "http:judge"));
+        assert.equal(engines.running.get("runtime:aux")?.inst, origAux, "protected R must remain loaded during J");
+      });
+
+      // 4. Second interactive render I2 on gpu0.
+      await withAcquiredLease(
+        sched,
+        {
+          key: "runtime:sd-main",
+          groupKey: "demo-sd",
+          cls: "interactive",
+          client: "agent",
+          jobId: "render-2",
+          sessionId: "sess-http-main",
+        },
+        "render I2",
+        (i2) => {
+          assert.equal(i2.instance?.key, "runtime:sd-main");
+        },
+      );
+
+      // 5. Resume primary coding model P.
+      await withAcquiredLease(
+        sched,
+        { key: "http:primary", cls: "chat", client: "agent" },
+        "primary P2",
+        (p2) => {
+          assert.equal(p2.instance?.key, "http:primary");
+        },
+        { release: { chat: { toolCalls: false } } },
+      );
+
+      // Exact transition sequence and counts before teardown (P remains resident with 0 active leases).
+      assert.deepEqual(engines.events, [
+        "start:runtime:aux",
+        "start:http:primary",
+        "stop:http:primary",
+        "start:runtime:sd-main",
+        "stop:runtime:sd-main",
+        "start:http:judge",
+        "stop:http:judge",
+        "start:runtime:sd-main",
+        "stop:runtime:sd-main",
+        "start:http:primary",
+      ]);
+      assert.equal(count("start:http:primary"), 2);
+      assert.equal(count("stop:http:primary"), 1);
+      assert.equal(count("start:runtime:sd-main"), 2);
+      assert.equal(count("stop:runtime:sd-main"), 2);
+      assert.equal(count("start:http:judge"), 1);
+      assert.equal(count("stop:http:judge"), 1);
+      assert.equal(count("stop:runtime:aux"), 0);
+      assert.equal(count("unload:runtime:aux:lfm3"), 0);
+      assert.equal(engines.running.get("runtime:aux")?.inst, origAux);
+
+      const finalDevs = sched.status().devices;
+      const gpu0 = finalDevs.find((d) => d.device === "gpu0")!;
+      const gpu1 = finalDevs.find((d) => d.device === "gpu1")!;
+      assert.equal(gpu0.current, "http:primary");
+      assert.equal(gpu0.lastChat?.key, "http:primary");
+      assert.equal(gpu0.running.length, 0);
+      assert.equal(gpu1.running.length, 0);
+      assert.ok(gpu1.residents.some((r) => r.key === "runtime:aux" && r.subModels?.some((m) => m.id === "lfm3" && m.pinned)));
+    });
+  });
+
+  it("applies chatLingerMs only to conflicting batch work and not to interactive image tools after an HTTP tool call", async () => {
+    // Control 1: conflicting batch render must wait for chatLingerMs.
+    await withSwitchingFixture({ withPinnedAux: false, chatLingerMs: 5_000 }, async ({ engines, sched, advance }) => {
+      await withAcquiredLease(sched, { key: "http:primary", cls: "chat", client: "agent" }, "primary P", () => {}, {
+        release: { chat: { toolCalls: true } },
+      });
+
+      advance(1_000);
+      const batchHandle = sched.enqueue({ key: "runtime:sd-main", groupKey: "demo-sd", cls: "batch", client: "agent" });
+      try {
+        await new Promise((r) => setImmediate(r));
+        assert.equal(engines.events.includes("start:runtime:sd-main"), false, "batch work must respect chatLingerMs");
+        assert.equal(sched.status().devices.find((d) => d.device === "gpu0")!.current, "http:primary");
+
+        advance(4_000); // now = 15_000 == endedAt (10_000) + chatLingerMs (5_000)
+        sched.pump();
+        const batchLease = await grantBounded(batchHandle, "batch render after chatLingerMs");
+        try {
+          assert.equal(batchLease.instance?.key, "runtime:sd-main");
+        } finally {
+          batchLease.release();
+        }
+      } catch (err) {
+        batchHandle.cancel("batch linger test failed");
+        batchHandle.granted.then((l) => l.release(), () => {});
+        throw err;
+      }
+    });
+
+    // Control 2: equivalent interactive render switches immediately without advancing clock past chatLingerMs.
+    await withSwitchingFixture({ withPinnedAux: false, chatLingerMs: 5_000 }, async ({ engines, sched, advance }) => {
+      await withAcquiredLease(sched, { key: "http:primary", cls: "chat", client: "agent" }, "primary P", () => {}, {
+        release: { chat: { toolCalls: true } },
+      });
+
+      advance(1_000);
+      await withAcquiredLease(
+        sched,
+        { key: "runtime:sd-main", groupKey: "demo-sd", cls: "interactive", client: "agent" },
+        "interactive render without chatLingerMs",
+        (intLease) => {
+          assert.equal(intLease.instance?.key, "runtime:sd-main");
+          assert.equal(engines.events.includes("start:runtime:sd-main"), true);
+        },
+        { ms: 500 },
+      );
+    });
+  });
+
+  it("rejects over-budget judge atomically without partial launch, claim leak, or evicting pinned R, while judge fits on B alone", async () => {
+    // 1. Alongside pinned R (4,500 MiB on 12,000 MiB gpu1), 8,000 MiB judge-big must fail fast atomically.
+    await withSwitchingFixture({ withPinnedAux: true }, async ({ engines, sched }) => {
+      const origAux = engines.running.get("runtime:aux")!.inst;
+      await withAcquiredLease(sched, { key: "http:primary", cls: "chat", client: "agent" }, "primary P1", () => {}, {
+        release: { chat: { toolCalls: true } },
+      });
+
+      const bigHandle = sched.enqueue({ key: "http:judge-big", cls: "interactive", client: "agent" });
+      await expectRejectedBounded(
+        bigHandle,
+        (e: unknown) =>
+          e instanceof RejectedError &&
+          e.status === 503 &&
+          e.code === "insufficient_vram" &&
+          /gpu1 needs 8000 MiB/.test(e.message) &&
+          /7500 MiB unpinned/.test(e.message),
+        "over-budget judge-big beside pinned R",
+        800,
+      );
+
+      assert.equal(engines.events.includes("start:http:judge-big"), false, "no partial judge-big start");
+      assert.equal(engines.events.includes("stop:http:primary"), false, "primary on gpu0 must not be evicted on atomic reject");
+      assert.equal(engines.events.includes("stop:runtime:aux"), false, "pinned R must not be stopped");
+      assert.equal(engines.events.includes("unload:runtime:aux:lfm3"), false, "pinned sub-model must not be unloaded");
+      assert.equal(engines.running.get("runtime:aux")?.inst, origAux);
+
+      const gpu0 = sched.status().devices.find((d) => d.device === "gpu0")!;
+      const gpu1 = sched.status().devices.find((d) => d.device === "gpu1")!;
+      assert.equal(gpu0.current, "http:primary");
+      assert.equal(gpu0.running.length, 0);
+      assert.equal(gpu1.running.length, 0);
+
+      // P remains immediately usable on demand.
+      await withAcquiredLease(sched, { key: "http:primary", cls: "chat", client: "agent" }, "primary P2", (p2) => {
+        assert.equal(p2.instance?.key, "http:primary");
+      });
+    });
+
+    // 2. Control: the same 8,000 MiB judge-big fits on gpu1 alone when R is absent.
+    await withSwitchingFixture({ withPinnedAux: false }, async ({ sched }) => {
+      await withAcquiredLease(sched, { key: "http:judge-big", cls: "interactive", client: "agent" }, "judge-big alone", (lease) => {
+        assert.equal(lease.instance?.key, "http:judge-big");
+      });
+    });
+  });
+
+  it("does not eager-return HTTP P during a post-render gap before J, preserves idle return and standalone llama eager return", async () => {
+    // 1. Fresh HTTP-only session: I completes with sessionId -> hold a gap within idleReturnMs -> no eager marker or P restart -> J runs next.
+    await withSwitchingFixture({ withPinnedAux: true, idleReturnMs: 90_000 }, async ({ engines, sched, advance }) => {
+      await withAcquiredLease(sched, { key: "http:primary", cls: "chat", client: "agent" }, "primary P", () => {}, {
+        release: { chat: { toolCalls: true } },
+      });
+
+      await withAcquiredLease(
+        sched,
+        {
+          key: "runtime:sd-main",
+          groupKey: "demo-sd",
+          cls: "interactive",
+          client: "agent",
+          jobId: "render-gap",
+          sessionId: "sess-http-fresh",
+        },
+        "render I1",
+        () => {},
+      );
+
+      // Gap within idleReturnMs: no eager marker, no premature restart of P, lastChat still identifies P.
+      advance(10_000);
+      sched.pump();
+      await new Promise((r) => setImmediate(r));
+      const gpu0Gap = sched.status().devices.find((d) => d.device === "gpu0")!;
+      assert.equal(gpu0Gap.eager, null, "HTTP primary must not register eager return");
+      assert.equal(gpu0Gap.lastChat?.key, "http:primary");
+      assert.equal(gpu0Gap.current, "runtime:sd-main");
+      assert.equal(engines.events.filter((e) => e === "start:http:primary").length, 1);
+
+      // Now J arrives after the gap and runs next without any intermediate P start.
+      await withAcquiredLease(sched, { key: "http:judge", cls: "interactive", client: "agent" }, "judge J after gap", (j) => {
+        assert.equal(j.instance?.key, "http:judge");
+        assert.equal(engines.events.filter((e) => e === "start:http:primary").length, 1);
+      });
+
+      // No next request arrives after J: once idleReturnMs elapses, idle return restores P (preferred lastChat).
+      advance(90_000);
+      sched.pump();
+      await waitUntil(() => engines.running.has("http:primary"), 1500, "idle return to http:primary");
+      assert.equal(engines.events.filter((e) => e === "start:http:primary").length, 2);
+      assert.equal(sched.status().devices.find((d) => d.device === "gpu0")!.current, "http:primary");
+    });
+
+    // 2. Independent control: standalone llama lane-0 session (registered via noteSession) STILL triggers eager return.
+    await withSwitchingFixture({ withPinnedAux: false, idleReturnMs: 90_000 }, async ({ engines, sched, advance }) => {
+      sched.noteSession("sess-llama-fresh", "llama:solo-llama");
+      await withAcquiredLease(sched, { key: "llama:solo-llama", cls: "chat", client: "agent" }, "standalone llama P", () => {}, {
+        release: { chat: { toolCalls: true } },
+      });
+
+      await withAcquiredLease(
+        sched,
+        {
+          key: "runtime:sd-main",
+          groupKey: "demo-sd",
+          cls: "interactive",
+          client: "agent",
+          jobId: "render-llama",
+          sessionId: "sess-llama-fresh",
+        },
+        "render I1 for llama session",
+        () => {},
+      );
+
+      // Immediately (only 1 s elapsed, far below idleReturnMs=90 s), eager return restarts llama:solo-llama.
+      advance(1_000);
+      await waitUntil(() => engines.running.has("llama:solo-llama"), 1500, "standalone llama eager return");
+      assert.equal(engines.events.filter((e) => e === "start:llama:solo-llama").length, 2);
+    });
   });
 });
