@@ -404,7 +404,7 @@ One process hosting several checkpoints with their companion files, rendering on
 
 Any local inference server that speaks HTTP (a speech recogniser, a Python serving framework, a node-graph image tool, an embedding or rerank server) can be an engine without a dedicated adapter. The recipe gives the binary, the files, a command template with placeholders for the port and file paths (expanded as an argument list, never through a shell), and a health probe. The service launches it, waits for the probe, and treats it like any other engine: one device owner, leases, exclusivity, isolation, watchdogs.
 
-What the service can translate for it depends on the protocols the recipe declares: a server that speaks an OpenAI-shaped protocol is published under the matching capability, and every HTTP engine is reachable raw through the upstream passthrough, where the service only acquires the lease and forwards the request untouched. This is the extension point for "a new kind of server": as long as the server has a health endpoint and a port, no code is needed.
+What the service can translate for it depends on the protocols the recipe declares: a server that speaks a supported OpenAI-shaped protocol (`openai-chat`, `openai-embeddings`, `openai-stt`, `openai-tts`) can be published under the matching capability, and an HTTP engine is reachable raw through the upstream passthrough when explicitly bound in `endpoints.upstream` (a protocol declaration alone does not create a route), where the service acquires the lease and forwards the request untouched (HTTP image generation uses passthrough until an OpenAI images translator exists). This is the extension point for "a new kind of server": as long as the server has a health endpoint and a port, no code is needed.
 
 ### 8.5 One-shot CLI engines
 
@@ -529,7 +529,7 @@ How the intended uses map onto the pieces above.
 
 **Ad hoc auxiliary models with a remote harness.** The remote harness does not touch the local service; local scripts call embedding, translation, medical, or diffusion entries by published name, with class suffixes to express urgency. Exclusivity in `shared` mode lets the scheduler arbitrate purely by class.
 
-**Adding a service.** A new model is a recipe plus an enable entry plus a published name. A new server kind is an `http` recipe with a command template and health probe; if it speaks an OpenAI-shaped protocol it is published under that capability, otherwise clients reach it raw through passthrough. A new tool with no server is a `cli` recipe. Only a genuinely new translated wire protocol needs code.
+**Adding a service.** A new model is a recipe plus an enable entry plus a published name. A new server kind is an `http` recipe with a command template and health probe; if it speaks a supported OpenAI-shaped protocol (`openai-chat`, `openai-embeddings`, `openai-stt`, `openai-tts`) it is published under that capability, otherwise clients reach it raw through passthrough. A new tool with no server is a `cli` recipe. Only a genuinely new translated wire protocol needs code.
 
 ## 15. Design decisions and rejected alternatives
 

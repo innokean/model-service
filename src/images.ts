@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import type { Blobs } from "./blobs.ts";
-import { LoraRequestError, loraView, validateLoraSelection } from "./config/loader.ts";
+import { canServeImages, LoraRequestError, loraView, validateLoraSelection } from "./config/loader.ts";
 import type { EnabledSdRecipe, LoraSelection, ResolvedConfig, SdRuntimeSpec } from "./config/types.ts";
 import type { Log } from "./log.ts";
 import { RejectedError } from "./scheduler/index.ts";
@@ -45,14 +45,14 @@ export function parseImageGenerationRequest(
     );
   }
 
-  const rawEntry = cfg.enabled[entryId];
-  if (!rawEntry || rawEntry.adapter !== "sd-recipe") {
+  const rawEntry = Object.hasOwn(cfg.enabled, entryId) ? cfg.enabled[entryId] : undefined;
+  if (!canServeImages(rawEntry)) {
     throw new RejectedError(
       501,
       `image model "${publicId}" targets adapter "${rawEntry?.adapter ?? "unknown"}"; /v1/images/generations currently supports sd-recipe targets only`,
     );
   }
-  const entry = rawEntry as EnabledSdRecipe;
+  const entry = rawEntry;
 
   const why = unavailable.get(entry.id) ?? unavailable.get(`runtime:${entry.runtime}`);
   if (why) throw new RejectedError(503, `image model "${publicId}" is unavailable: ${why}`);

@@ -1,4 +1,7 @@
 import assert from "node:assert/strict";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { describe, it } from "node:test";
 import {
   launchFiles,
@@ -259,5 +262,101 @@ describe("online reload", () => {
       unavailable.has("qwen3.8"),
       "missing model files are reported for the new config",
     );
+  });
+
+  it("keeps running config and valid routes when reload introduces HTTP openai-images or raw llama-router bindings", async () => {
+    const tmp = mkdtempSync(join(tmpdir(), "ms-reload-ep-"));
+    try {
+      const recipesDir = join(tmp, "recipes");
+      mkdirSync(join(recipesDir, "t"), { recursive: true });
+      const m = join(tmp, "m.gguf");
+      writeFileSync(m, "m");
+      writeFileSync(
+        join(recipesDir, "t/http-img.json"),
+        JSON.stringify({
+          adapter: "http",
+          binary: "fake-http",
+          files: { model: m },
+          command: ["--port", "{port}"],
+          health: { path: "/health", expectStatus: 200 },
+          protocols: ["upstream", "openai-images"],
+        }),
+      );
+
+      const makeLocal = (patch: (raw: Record<string, any>) => void = () => {}) =>
+        makeConfig((raw) => {
+          raw.recipeDirs = [recipesDir, "recipes"];
+          raw.binaries["fake-http"] = "/usr/bin/fake-http";
+          raw.enable["http-img"] = { recipe: "t/http-img", devices: ["cpu"] };
+          raw.endpoints = {
+            openai: { chat: { primary: "qwen3.8" } },
+            upstream: { sd: "sd-main", rawimg: "http-img" },
+          };
+          patch(raw);
+        });
+
+      const current = makeLocal();
+      let nextCfg: () => ResolvedConfig = () => current;
+      const applied: string[] = [];
+      const unavailable = new Map<string, string>([["qwen3.8", "missing weights"]]);
+      const reloader = new Reloader({
+        current,
+        load: async () => nextCfg(),
+        scheduler: {
+          applyConfig: async (c, beforePump) => {
+            applied.push(`scheduler:${c.configPath}`);
+            beforePump?.();
+            return { restarted: [] };
+          },
+        },
+        components: [{ applyConfig: (c) => applied.push(`gateway:${c.configPath}`) }],
+        unavailable,
+        log: noopLog,
+      });
+
+      const assertUnchanged = () => {
+        assert.equal(reloader.config, current);
+        assert.equal(reloader.config.endpoints.upstream.rawimg, "http-img");
+        assert.equal(reloader.config.endpoints.openai.images.bad, undefined);
+        assert.equal(reloader.config.endpoints.upstream.badrouter, undefined);
+        assert.equal(applied.length, 0, "scheduler and components must not be touched on rejected reload");
+        assert.deepEqual([...unavailable], [["qwen3.8", "missing weights"]]);
+      };
+
+      // 1. Adding an HTTP openai-images binding on an otherwise valid config must fail 400.
+      nextCfg = () =>
+        makeLocal((raw) => {
+          raw.endpoints.openai.images = { bad: "http-img" };
+        });
+      await assert.rejects(
+        () => reloader.reload("bad-http-images"),
+        (e: unknown) =>
+          e instanceof RejectedError &&
+          e.status === 400 &&
+          /endpoints\.openai\.images\.bad/.test(e.message) &&
+          /"http-img"/.test(e.message) &&
+          /sd-recipe/.test(e.message) &&
+          /stays active/.test(e.message),
+      );
+      assertUnchanged();
+
+      // 2. Independently, adding a raw upstream binding to a llama-router runtime must fail 400.
+      nextCfg = () =>
+        makeLocal((raw) => {
+          raw.endpoints.upstream.badrouter = "audio-cpu";
+        });
+      await assert.rejects(
+        () => reloader.reload("bad-raw-router"),
+        (e: unknown) =>
+          e instanceof RejectedError &&
+          e.status === 400 &&
+          /endpoints\.upstream\.badrouter/.test(e.message) &&
+          /"audio-cpu"/.test(e.message) &&
+          /stays active/.test(e.message),
+      );
+      assertUnchanged();
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
   });
 });

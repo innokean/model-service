@@ -99,4 +99,34 @@ describe("parseImageGenerationRequest", () => {
       (e: { status?: number }) => e.status === 400,
     );
   });
+
+  it("keeps 501 dispatch backstop if a synthetic config bypasses loader validation", () => {
+    const synthetic = structuredClone(cfg);
+    synthetic.enabled["http-img"] = {
+      id: "http-img",
+      recipeId: "t/http-img",
+      adapter: "http",
+      binary: "fake-http",
+      binaryPath: "/usr/bin/fake-http",
+      devices: ["gpu0"],
+      deviceClaims: [{ device: "gpu0", sharing: "exclusive" }],
+      devicePolicy: "all",
+      declaredDevices: ["gpu0"],
+      files: {},
+      fileRefs: {},
+      command: ["--port", "{port}"],
+      env: {},
+      isolation: synthetic.isolation,
+      health: { path: "/health", expectStatus: 200, timeoutMs: 60_000 },
+      protocols: ["upstream", "openai-images"],
+      readyTimeoutMs: 60_000,
+      tags: [],
+    };
+    synthetic.endpoints.openai.images["bad-http"] = "http-img";
+    assert.throws(
+      () => parseImageGenerationRequest({ model: "bad-http", prompt: "hi" }, synthetic, none),
+      (e: { status?: number; message?: string }) =>
+        e.status === 501 && /targets adapter "http"/.test(e.message ?? "") && /sd-recipe targets only/.test(e.message ?? ""),
+    );
+  });
 });

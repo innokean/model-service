@@ -8,6 +8,9 @@ import {
   advertisedContext,
   canServeChat,
   canServeEmbeddings,
+  canServeImages,
+  canServeStt,
+  canServeTts,
   checkAvailability,
   ConfigError,
   configDiagnostics,
@@ -19,6 +22,7 @@ import {
   loadConfig,
   loraKey,
   parseHostConfig,
+  resolveUpstreamTarget,
   routerIni,
   validateLoraSelection,
   routerLanes,
@@ -601,6 +605,159 @@ describe("v2 config loader", () => {
         () => validateLoraSelection(cfg.enabled.qwen as any, [{ id: "constructor", strength: 1 }], new Map()),
         /unknown adapter "constructor"/,
       );
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("rejects HTTP openai-images publication and raw llama-router upstream while preserving valid bindings", () => {
+    const tmp = mkdtempSync(join(tmpdir(), "ms-ep-valid-"));
+    try {
+      const recipesDir = join(tmp, "recipes");
+      mkdirSync(join(recipesDir, "t"), { recursive: true });
+      const m = join(tmp, "m.gguf");
+      const d = join(tmp, "d.safetensors");
+      writeFileSync(m, "m");
+      writeFileSync(d, "d");
+
+      writeFileSync(
+        join(recipesDir, "t/http-multi.json"),
+        JSON.stringify({
+          adapter: "http",
+          binary: "fake-http",
+          files: { model: m },
+          command: ["--port", "{port}"],
+          health: { path: "/health", expectStatus: 200 },
+          protocols: ["upstream", "openai-chat", "openai-images"],
+        }),
+      );
+      writeFileSync(
+        join(recipesDir, "t/edit-only-sd.json"),
+        JSON.stringify({
+          adapter: "sd-recipe",
+          sdRecipe: "edit-only",
+          files: { diffusion_model: d },
+          modes: ["edit"],
+        }),
+      );
+      writeFileSync(
+        join(recipesDir, "t/child.json"),
+        JSON.stringify({
+          adapter: "llama-router-model",
+          files: { model: m },
+          ctxSize: 4096,
+          capabilities: { chat: true, embeddings: true, stt: { maxSeconds: 30 }, tts: { voices: ["a"], maxChars: 100, sampleRate: 24000, streaming: true } },
+        }),
+      );
+
+      const makeHost = (patch: (h: Record<string, any>) => void = () => {}) => {
+        const h: Record<string, any> = {
+          schemaVersion: 2,
+          dataRoot: join(tmp, "data"),
+          modelsDir: join(tmp, "models"),
+          recipeDirs: [recipesDir, join(repoRoot, "recipes")],
+          binaries: { llama: "/usr/bin/llama-server", sd: "/usr/bin/sd-server", "fake-http": "/usr/bin/fake-http", realesrgan: "/usr/bin/realesrgan" },
+          devices: { gpu0: { kind: "gpu", uuid: "0", reserveMiB: 512 }, cpu: { kind: "cpu", reserveMiB: 1024 } },
+          runtimes: {
+            "sd-main": { adapter: "sd", binary: "sd", devices: ["gpu0"], backend: "cuda0" },
+            "aux-cpu": { adapter: "llama-router", binary: "llama", devices: ["cpu"] },
+          },
+          enable: {
+            "qwen3.8": { recipe: "llm/qwen3.8-27b", devices: ["gpu0"], slots: { count: 1 } },
+            "http-multi": { recipe: "t/http-multi", devices: ["gpu0"] },
+            "sd-gen": { recipe: "sd/qwen-image-21", runtime: "sd-main" },
+            "sd-edit": { recipe: "t/edit-only-sd", runtime: "sd-main" },
+            "0": { recipe: "t/child", runtime: "aux-cpu", residency: "pinned" },
+            upscale: { recipe: "cli/realesrgan-x4.example", devices: ["gpu0"] },
+          },
+          endpoints: {
+            openai: {
+              chat: { work: "qwen3.8", "http-chat": "http-multi", "router-chat": "0" },
+              embeddings: { embed: "0" },
+              images: { gen: "sd-gen", "edit-only": "sd-edit" },
+              stt: { stt: "0" },
+              tts: { tts: "0" },
+            },
+            upstream: { sd: "sd-main", rawhttp: "http-multi", rawllama: "qwen3.8" },
+            roles: { judge: "http-multi" },
+          },
+        };
+        patch(h);
+        return h;
+      };
+
+      // Valid baseline: multi-protocol HTTP entry declaring openai-images loads cleanly when used via chat + upstream;
+      // edit-only SD binding remains loadable (known limitation).
+      const valid = parseHostConfig(makeHost(), "valid.json", { rootDir: repoRoot });
+      assert.deepEqual((valid.enabled["http-multi"] as EnabledHttp).protocols, ["upstream", "openai-chat", "openai-images"]);
+      assert.equal(canServeImages(valid.enabled["sd-gen"]), true);
+      assert.equal(canServeImages(valid.enabled["http-multi"]), false);
+      assert.equal(canServeStt(valid.enabled["0"]), true);
+      assert.equal(canServeTts(valid.enabled["0"]), true);
+      assert.deepEqual((valid.enabled["sd-edit"] as EnabledSdRecipe).modes, ["edit"]);
+
+      // 1. Reject HTTP openai-images publication, naming the binding, target, and sd-recipe requirement.
+      assert.throws(
+        () => parseHostConfig(makeHost((h) => { h.endpoints.openai.images.bad = "http-multi"; }), "bad-img.json", { rootDir: repoRoot }),
+        (e: unknown) =>
+          e instanceof ConfigError &&
+          /endpoints\.openai\.images\.bad/.test(e.message) &&
+          /"http-multi"/.test(e.message) &&
+          /sd-recipe/.test(e.message),
+      );
+      assert.throws(
+        () => parseHostConfig(makeHost((h) => { h.endpoints.openai.images.missing = "nope"; }), "bad-img-unk.json", { rootDir: repoRoot }),
+        (e: unknown) => e instanceof ConfigError && /endpoints\.openai\.images\.missing/.test(e.message) && /unknown target "nope"/.test(e.message),
+      );
+
+      // 2. Reject raw upstream targeting llama-router runtime (even with a child named "0") or a router child.
+      assert.throws(
+        () => parseHostConfig(makeHost((h) => { h.endpoints.upstream.r = "aux-cpu"; }), "bad-up-rt.json", { rootDir: repoRoot }),
+        (e: unknown) =>
+          e instanceof ConfigError &&
+          /endpoints\.upstream\.r/.test(e.message) &&
+          /"aux-cpu"/.test(e.message) &&
+          /endpoints\.openai\./.test(e.message),
+      );
+      assert.throws(
+        () => parseHostConfig(makeHost((h) => { h.endpoints.upstream.c = "0"; }), "bad-up-child.json", { rootDir: repoRoot }),
+        (e: unknown) =>
+          e instanceof ConfigError &&
+          /endpoints\.upstream\.c/.test(e.message) &&
+          /"0"/.test(e.message) &&
+          /endpoints\.openai\./.test(e.message),
+      );
+      assert.throws(
+        () => parseHostConfig(makeHost((h) => { h.endpoints.upstream.s = "sd-gen"; }), "bad-up-sd-recipe.json", { rootDir: repoRoot }),
+        (e: unknown) => e instanceof ConfigError && /endpoints\.upstream\.s/.test(e.message) && /"sd-gen"/.test(e.message),
+      );
+      assert.throws(
+        () => parseHostConfig(makeHost((h) => { h.endpoints.upstream.u = "nope"; }), "bad-up-unk.json", { rootDir: repoRoot }),
+        (e: unknown) => e instanceof ConfigError && /endpoints\.upstream\.u/.test(e.message) && /unknown target "nope"/.test(e.message),
+      );
+
+      // Wrong-protocol negatives for STT/TTS.
+      assert.throws(
+        () => parseHostConfig(makeHost((h) => { h.endpoints.openai.stt.bad = "http-multi"; }), "bad-stt.json", { rootDir: repoRoot }),
+        /endpoints\.openai\.stt\.bad/,
+      );
+      assert.throws(
+        () => parseHostConfig(makeHost((h) => { h.endpoints.openai.tts.bad = "http-multi"; }), "bad-tts.json", { rootDir: repoRoot }),
+        /endpoints\.openai\.tts\.bad/,
+      );
+
+      // Shared raw-target predicate never falls through from a disallowed runtime to a same-named enabled entry.
+      const collisionEnabled = { ...valid.enabled, "aux-cpu": valid.enabled["http-multi"]! };
+      assert.deepEqual(resolveUpstreamTarget(valid.runtimes, collisionEnabled, "aux-cpu"), {
+        ok: false,
+        reason: "llama-router",
+        adapter: "llama-router",
+      });
+      assert.deepEqual(resolveUpstreamTarget(valid.runtimes, valid.enabled, "sd-main"), {
+        ok: true,
+        engineKey: "runtime:sd-main",
+        unavailableKey: "runtime:sd-main",
+      });
     } finally {
       rmSync(tmp, { recursive: true, force: true });
     }

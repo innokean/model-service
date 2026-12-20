@@ -1,4 +1,5 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
+import { resolveUpstreamTarget } from "./config/loader.ts";
 import type { Cls, ResolvedConfig } from "./config/types.ts";
 import { bufferView, readBody, writeDrained } from "./http-util.ts";
 import { RejectedError, type Scheduler } from "./scheduler/index.ts";
@@ -37,21 +38,16 @@ export async function proxyUpstream(
   search: string,
   client: string,
 ): Promise<void> {
-  const target = cfg.endpoints.upstream[name];
+  const target = Object.hasOwn(cfg.endpoints.upstream, name) ? cfg.endpoints.upstream[name] : undefined;
   if (!target) throw new RejectedError(404, `unknown upstream "${name}"; available: ${Object.keys(cfg.endpoints.upstream).join(", ") || "none"}`);
 
-  let engineKey: string;
-  if (cfg.runtimes[target]) {
-    const why = unavailable.get(`runtime:${target}`);
-    if (why) throw new RejectedError(503, `upstream "${name}" is unavailable: ${why}`);
-    engineKey = `runtime:${target}`;
-  } else {
-    const e = cfg.enabled[target];
-    if (!e || (e.adapter !== "http" && e.adapter !== "llama")) throw new RejectedError(404, `upstream target "${target}" is not proxyable`);
-    const why = unavailable.get(e.id);
-    if (why) throw new RejectedError(503, `upstream "${name}" is unavailable: ${why}`);
-    engineKey = `${e.adapter}:${e.id}`;
+  const resolved = resolveUpstreamTarget(cfg.runtimes, cfg.enabled, target);
+  if (!resolved.ok) {
+    throw new RejectedError(404, `upstream target "${target}" is not proxyable`);
   }
+  const why = unavailable.get(resolved.unavailableKey);
+  if (why) throw new RejectedError(503, `upstream "${name}" is unavailable: ${why}`);
+  const engineKey = resolved.engineKey;
 
   const hdrPrio = typeof req.headers["x-priority"] === "string" ? req.headers["x-priority"].trim().toLowerCase() : "";
   const cls: Cls = hdrPrio === "chat" || hdrPrio === "batch" ? hdrPrio : "interactive";

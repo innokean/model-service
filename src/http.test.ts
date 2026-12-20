@@ -7,7 +7,7 @@ import { join } from "node:path";
 import { describe, it } from "node:test";
 import { Audio } from "./audio.ts";
 import { Blobs, sha256 } from "./blobs.ts";
-import { loraKey, parseHostConfig } from "./config/loader.ts";
+import { configDiagnostics, loraKey, parseHostConfig } from "./config/loader.ts";
 import type { EngineManager, Instance } from "./engines/adapter.ts";
 import { LocalEngineManager } from "./engines/manager.ts";
 import type { GpuProbe } from "./engines/nvidia.ts";
@@ -1153,6 +1153,829 @@ describe("HTTP end-to-end (chat, exclusivity, audio, blobs, sd+cli tasks, upstre
       }
     } finally {
       sdServer.close();
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("Change A: dispatch matrix, backstops, and lease cleanup", () => {
+  it("enforces proxyUpstream raw-target backstop before body read, availability, or lease", async () => {
+    const tmp = mkdtempSync(join(tmpdir(), "ms-up-backstop-"));
+    try {
+      const recipesDir = join(tmp, "recipes");
+      mkdirSync(join(recipesDir, "t"), { recursive: true });
+      const m = join(tmp, "m.gguf");
+      const d = join(tmp, "d.safetensors");
+      writeFileSync(m, "m");
+      writeFileSync(d, "d");
+      writeFileSync(join(recipesDir, "t/child.json"), JSON.stringify({
+        adapter: "llama-router-model", files: { model: m }, ctxSize: 4096, capabilities: { chat: true },
+      }));
+      writeFileSync(join(recipesDir, "t/http.json"), JSON.stringify({
+        adapter: "http", binary: "fake-http", files: { model: m }, command: ["--port", "{port}"],
+        health: { path: "/health", expectStatus: 200 }, protocols: ["upstream"],
+      }));
+      writeFileSync(join(recipesDir, "t/sd.json"), JSON.stringify({
+        adapter: "sd-recipe", sdRecipe: "demo", files: { diffusion_model: d }, modes: ["generate"],
+      }));
+
+      const cfg = parseHostConfig({
+        schemaVersion: 2,
+        dataRoot: join(tmp, "data"),
+        modelsDir: join(tmp, "models"),
+        recipeDirs: [recipesDir],
+        binaries: { llama: "/bin/true", sd: "/bin/true", "fake-http": "/bin/true" },
+        devices: { gpu0: { kind: "gpu", uuid: "GPU-0", freeMs: 0, freedMs: 100 }, cpu: { kind: "cpu", freeMs: 0, freedMs: 100 } },
+        policy: { limits: { blobMaxBytes: 64 } },
+        runtimes: {
+          "sd-main": { adapter: "sd", binary: "sd", devices: ["gpu0"], backend: "cuda0" },
+          "audio-cpu": { adapter: "llama-router", binary: "llama", devices: ["cpu"] },
+        },
+        enable: {
+          "0": { recipe: "t/child", runtime: "audio-cpu", residency: "pinned" },
+          "http-fallback": { recipe: "t/http", devices: ["cpu"] },
+          "demo-sd": { recipe: "t/sd", runtime: "sd-main" },
+        },
+        endpoints: { upstream: { sd: "sd-main" } },
+      }, join(tmp, "host.json"), { rootDir: tmp });
+
+      // Bypass loader validation with synthetic raw mappings to disallowed targets,
+      // including a same-named enabled HTTP entry to verify runtime match never falls through.
+      cfg.enabled["audio-cpu"] = cfg.enabled["http-fallback"]!;
+      cfg.endpoints.upstream.router = "audio-cpu";
+      cfg.endpoints.upstream.child = "0";
+
+      let upstreamCalls = 0;
+      const stub = createServer((_req, res) => {
+        upstreamCalls++;
+        res.writeHead(200);
+        res.end("ok");
+      });
+      await new Promise<void>((r) => stub.listen(0, "127.0.0.1", () => r()));
+      const stubUrl = `http://127.0.0.1:${(stub.address() as AddressInfo).port}`;
+
+      const fakeEngines: EngineManager = {
+        async start(key): Promise<Instance> {
+          return {
+            key, kind: "sd", targetId: key.slice(key.indexOf(":") + 1), devices: ["gpu0"],
+            baseUrl: stubUrl, headers: {},
+            proc: { name: key, pid: 1, startTime: "1", cmd: [key], startedAt: Date.now() },
+            exited: new Promise(() => {}),
+          };
+        },
+        async stop() {},
+        async saveState() { return { tokens: 0, skipped: true }; },
+        async restoreState() { return 0; },
+        async unloadModel() {},
+        warmPageCache() {},
+        async runCli() { return { outputs: {}, durationMs: 1 }; },
+        async memory() { return { usedMiB: 0, totalMiB: 24_000, freeMiB: 24_000, ownPids: [], foreignPids: [] }; },
+      };
+
+      const store = new Store(join(tmp, "data/state.sqlite"));
+      const blobs = new Blobs(join(tmp, "data/blobs"));
+      const unavailable = new Map<string, string>();
+      const sched = new Scheduler(cfg, fakeEngines, noopLog, unavailable);
+      let enqueueCalls = 0;
+      const origEnqueue = sched.enqueue.bind(sched);
+      sched.enqueue = ((spec: Parameters<Scheduler["enqueue"]>[0]) => {
+        enqueueCalls++;
+        return origEnqueue(spec);
+      }) as Scheduler["enqueue"];
+      sched.start();
+      const tasks = new Tasks(cfg, store, blobs, fakeEngines, sched, noopLog, unavailable);
+      const server = createHttpServer({
+        cfg, scheduler: sched,
+        gateway: new Gateway(cfg, sched, noopLog, unavailable),
+        audio: new Audio(cfg, sched, noopLog, unavailable),
+        images: new Images(cfg, tasks, blobs, unavailable, noopLog),
+        tasks, blobs, unavailable, log: noopLog, shutdown: () => {}, status: () => ({}),
+      });
+      await new Promise<void>((r) => server.listen(0, "127.0.0.1", () => r()));
+      const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+
+      try {
+        // Disallowed llama-router runtime must return 404 even with a same-named http entry, child "0",
+        // an oversized body (> blobMaxBytes: 64, which would be 413 if readBody ran), and an unavailable
+        // runtime:audio-cpu key (404 before body read, availability check, or lease).
+        unavailable.set("runtime:audio-cpu", "no binary");
+        const rRouter = await fetch(`${base}/upstream/router/v1/models`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "X-Client-Id": "c1" },
+          body: JSON.stringify({ payload: "x".repeat(256) }),
+        });
+        assert.equal(rRouter.status, 404);
+        assert.match(await rRouter.text(), /not proxyable/);
+
+        const rChild = await fetch(`${base}/upstream/child/health`, { headers: { "X-Client-Id": "c1" } });
+        assert.equal(rChild.status, 404);
+        assert.match(await rChild.text(), /not proxyable/);
+
+        // Valid SD runtime marked unavailable still returns 503 with zero enqueues.
+        unavailable.set("runtime:sd-main", "missing sd binary");
+        const rSdUnavail = await fetch(`${base}/upstream/sd/sdcpp/v1/capabilities`, { headers: { "X-Client-Id": "c1" } });
+        assert.equal(rSdUnavail.status, 503);
+        assert.match(await rSdUnavail.text(), /missing sd binary/);
+
+        assert.equal(enqueueCalls, 0, "rejected/unavailable upstream requests must never enqueue");
+        assert.equal(upstreamCalls, 0, "rejected/unavailable upstream requests must never call upstream");
+
+        // Positive raw SD control once available.
+        unavailable.delete("runtime:sd-main");
+        const rSdOk = await fetch(`${base}/upstream/sd/sdcpp/v1/capabilities`, { headers: { "X-Client-Id": "c1" } });
+        assert.equal(rSdOk.status, 200);
+        assert.equal(enqueueCalls, 1);
+        assert.equal(upstreamCalls, 1);
+      } finally {
+        server.close();
+        await tasks.shutdown();
+        await sched.shutdown();
+        store.close();
+        stub.close();
+      }
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("dispatches every supported operation cell and cleans up leases on failure and disconnect", async () => {
+    const tmp = mkdtempSync(join(tmpdir(), "ms-matrix-"));
+    try {
+      const recipesDir = join(tmp, "recipes");
+      mkdirSync(join(recipesDir, "t"), { recursive: true });
+      const m = join(tmp, "m.gguf");
+      const d = join(tmp, "d.safetensors");
+      writeFileSync(m, "m");
+      writeFileSync(d, "d");
+
+      writeFileSync(join(recipesDir, "t/llama-chat.json"), JSON.stringify({
+        adapter: "llama", name: "SoloChat", context: 4096, files: { model: m },
+      }));
+      writeFileSync(join(recipesDir, "t/llama-embed.json"), JSON.stringify({
+        adapter: "llama", name: "SoloEmbed", context: 2048, embeddings: true, files: { model: m },
+      }));
+      writeFileSync(join(recipesDir, "t/router-child.json"), JSON.stringify({
+        adapter: "llama-router-model", files: { model: m }, ctxSize: 4096,
+        capabilities: {
+          chat: true,
+          embeddings: true,
+          stt: { maxSeconds: 30 },
+          tts: { voices: ["alice"], defaultVoice: "alice", maxChars: 200, sampleRate: 24000, streaming: true },
+        },
+      }));
+      writeFileSync(join(recipesDir, "t/http-all.json"), JSON.stringify({
+        adapter: "http", binary: "fake-http", files: { model: m }, command: ["--port", "{port}"],
+        health: { path: "/health", expectStatus: 200 },
+        protocols: ["upstream", "openai-chat", "openai-embeddings", "openai-stt", "openai-tts", "openai-images"],
+      }));
+      writeFileSync(join(recipesDir, "t/sd.json"), JSON.stringify({
+        adapter: "sd-recipe", sdRecipe: "demo-sd", files: { diffusion_model: d },
+        limits: { maxPixels: 1024 * 1024, maxInputImages: 4 }, modes: ["generate"],
+      }));
+
+      // Fake servers recording actual requests + supporting gated disconnects, failure injection, and SD job cancellation.
+      const withTimeout = <T>(p: Promise<T>, ms: number, what: string): Promise<T> =>
+        new Promise<T>((resolve, reject) => {
+          const timer = setTimeout(() => reject(new Error(`timed out after ${ms}ms waiting for ${what}`)), ms);
+          p.then(
+            (v) => {
+              clearTimeout(timer);
+              resolve(v);
+            },
+            (e) => {
+              clearTimeout(timer);
+              reject(e);
+            },
+          );
+        });
+
+      const waitUntil = async (pred: () => boolean, ms: number, what: string) => {
+        const deadline = Date.now() + ms;
+        while (!pred()) {
+          if (Date.now() >= deadline) throw new Error(`timed out after ${ms}ms waiting for ${what}`);
+          await new Promise((r) => setTimeout(r, 10));
+        }
+      };
+
+      const calls: Array<{ server: string; url: string; body?: any }> = [];
+      let failNext: string | null = null;
+      interface HttpGate {
+        target: string;
+        arrived: Promise<void>;
+        closed: Promise<void>;
+        release: () => void;
+        _notifyArrived: () => void;
+        _notifyClosed: () => void;
+      }
+      let gateNext: HttpGate | null = null;
+
+      const maybeHold = async (server: string, reqUrl: string, res: import("node:http").ServerResponse): Promise<boolean> => {
+        if (gateNext && gateNext.target === server) {
+          const g = gateNext;
+          gateNext = null;
+          let unlocked!: () => void;
+          const p = new Promise<void>((r) => (unlocked = r));
+          g.release = unlocked;
+          // Register upstream response-close observer BEFORE signalling arrival.
+          res.on("close", () => {
+            if (!res.writableEnded) g._notifyClosed();
+          });
+          g._notifyArrived();
+          await p;
+          if (res.destroyed || res.writableEnded) return true;
+        }
+        if (failNext === `${server}:${reqUrl}` || failNext === server) {
+          failNext = null;
+          res.writeHead(500, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: { message: `forced failure on ${server}` } }));
+          return true;
+        }
+        return false;
+      };
+
+      const armGate = (target: string) => {
+        let notifyArrived!: () => void;
+        let notifyClosed!: () => void;
+        const arrived = new Promise<void>((r) => (notifyArrived = r));
+        const closed = new Promise<void>((r) => (notifyClosed = r));
+        const g: HttpGate = {
+          target,
+          arrived,
+          closed,
+          release: () => {},
+          _notifyArrived: notifyArrived,
+          _notifyClosed: notifyClosed,
+        };
+        gateNext = g;
+        return g;
+      };
+
+      const routerStates: Record<string, string> = { "child-pin": "loaded", "child-swap": "unloaded" };
+      const makeFakeServer = (name: string) => createServer((req, res) => {
+        if (name === "router" && req.url === "/models") {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          return res.end(JSON.stringify({ data: Object.entries(routerStates).map(([id, value]) => ({ id, status: { value } })) }));
+        }
+        const chunks: Buffer[] = [];
+        req.on("data", (c) => chunks.push(c));
+        req.on("end", async () => {
+          const raw = Buffer.concat(chunks);
+          let body: any;
+          try {
+            if (raw.length && req.headers["content-type"]?.includes("application/json")) {
+              body = JSON.parse(raw.toString("utf8"));
+            }
+          } catch { /* non-json */ }
+          calls.push({ server: name, url: req.url ?? "", body });
+          if (await maybeHold(name, req.url ?? "", res)) return;
+
+          if (name === "router" && (req.url === "/models/load" || req.url === "/models/unload")) {
+            routerStates[body.model] = req.url.endsWith("/load") ? "loaded" : "unloaded";
+            res.writeHead(200, { "Content-Type": "application/json" });
+            return res.end("{}");
+          }
+
+          if (req.url === "/v1/chat/completions") {
+            if (body?.stream) {
+              res.writeHead(200, { "Content-Type": "text/event-stream" });
+              res.write(`data: ${JSON.stringify({ id: "c1", choices: [{ index: 0, delta: { content: `from:${name}:${body.model ?? ""}` }, finish_reason: "stop" }] })}\n\n`);
+              return res.end("data: [DONE]\n\n");
+            }
+            res.writeHead(200, { "Content-Type": "application/json" });
+            return res.end(JSON.stringify({ id: "c1", choices: [{ index: 0, message: { role: "assistant", content: `from:${name}:${body?.model ?? ""}` }, finish_reason: "stop" }] }));
+          }
+          if (req.url === "/v1/embeddings") {
+            res.writeHead(200, { "Content-Type": "application/json" });
+            return res.end(JSON.stringify({ object: "list", data: [{ index: 0, embedding: [1, 2], server: name, model: body?.model ?? null }] }));
+          }
+          if (req.url === "/v1/audio/transcriptions") {
+            res.writeHead(200, { "Content-Type": "application/json" });
+            return res.end(JSON.stringify({ text: `stt:${name}` }));
+          }
+          if (req.url === "/tts" || req.url === "/v1/audio/speech") {
+            res.writeHead(200, { "Content-Type": "audio/wav" });
+            return res.end(Buffer.from(`tts:${name}`));
+          }
+          if (req.url?.startsWith("/raw")) {
+            res.writeHead(200, { "Content-Type": "application/json" });
+            return res.end(JSON.stringify({ server: name, url: req.url }));
+          }
+          res.writeHead(404);
+          res.end();
+        });
+      });
+
+      const soloChatSrv = makeFakeServer("llama-chat");
+      const soloEmbedSrv = makeFakeServer("llama-embed");
+      const routerSrv = makeFakeServer("router");
+      const httpSrv = makeFakeServer("http");
+      const sdJobs = new Map<string, any>();
+      interface SdHoldSpec {
+        onPoll?: (jobId: string) => void;
+        onCancel?: (jobId: string) => void;
+        releaseTerminal?: Promise<"cancelled" | "completed">;
+      }
+      let nextSdHold: SdHoldSpec | null = null;
+      const sdHoldByJob = new Map<string, SdHoldSpec>();
+      let sdSeq = 0;
+      const sdSrv = createServer((req, res) => {
+        const chunks: Buffer[] = [];
+        req.on("data", (c) => chunks.push(c));
+        req.on("end", async () => {
+          calls.push({ server: "sd", url: req.url ?? "" });
+          if (req.method === "POST" && req.url === "/sdcpp/v1/img_gen") {
+            const body = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+            const id = `sd-${++sdSeq}`;
+            if (nextSdHold) {
+              const hold = nextSdHold;
+              nextSdHold = null;
+              sdHoldByJob.set(id, hold);
+              sdJobs.set(id, { id, status: "generating", result: null, error: null });
+              void hold.releaseTerminal?.then((terminalStatus) => {
+                sdJobs.set(
+                  id,
+                  terminalStatus === "cancelled"
+                    ? { id, status: "cancelled", result: null, error: null }
+                    : { id, status: "completed", result: { images: [{ index: 0, b64_json: Buffer.from(`PNG:${body.prompt}`).toString("base64") }] }, error: null },
+                );
+              });
+            } else {
+              sdJobs.set(id, { id, status: "completed", result: { images: [{ index: 0, b64_json: Buffer.from(`PNG:${body.prompt}`).toString("base64") }] } });
+            }
+            res.writeHead(200, { "Content-Type": "application/json" });
+            return res.end(JSON.stringify({ id }));
+          }
+          const cancelMatch = /^\/sdcpp\/v1\/jobs\/([^/]+)\/cancel$/.exec(req.url ?? "");
+          if (req.method === "POST" && cancelMatch) {
+            const id = decodeURIComponent(cancelMatch[1]!);
+            sdHoldByJob.get(id)?.onCancel?.(id);
+            res.writeHead(200, { "Content-Type": "application/json" });
+            return res.end("{}");
+          }
+          const jobMatch = /^\/sdcpp\/v1\/jobs\/([^/]+)$/.exec(req.url ?? "");
+          if (req.method === "GET" && jobMatch) {
+            const id = decodeURIComponent(jobMatch[1]!);
+            sdHoldByJob.get(id)?.onPoll?.(id);
+            res.writeHead(200, { "Content-Type": "application/json" });
+            return res.end(JSON.stringify(sdJobs.get(id)));
+          }
+          if (req.url?.startsWith("/raw")) {
+            res.writeHead(200, { "Content-Type": "application/json" });
+            return res.end(JSON.stringify({ server: "sd", url: req.url }));
+          }
+          res.writeHead(404);
+          res.end();
+        });
+      });
+
+      await Promise.all([
+        new Promise<void>((r) => soloChatSrv.listen(0, "127.0.0.1", () => r())),
+        new Promise<void>((r) => soloEmbedSrv.listen(0, "127.0.0.1", () => r())),
+        new Promise<void>((r) => routerSrv.listen(0, "127.0.0.1", () => r())),
+        new Promise<void>((r) => httpSrv.listen(0, "127.0.0.1", () => r())),
+        new Promise<void>((r) => sdSrv.listen(0, "127.0.0.1", () => r())),
+      ]);
+      const urls: Record<string, string> = {
+        "llama:solo-chat": `http://127.0.0.1:${(soloChatSrv.address() as AddressInfo).port}`,
+        "llama:solo-embed": `http://127.0.0.1:${(soloEmbedSrv.address() as AddressInfo).port}`,
+        "llama:role-only": `http://127.0.0.1:${(soloChatSrv.address() as AddressInfo).port}`,
+        "runtime:aux": `http://127.0.0.1:${(routerSrv.address() as AddressInfo).port}`,
+        "http:http-multi": `http://127.0.0.1:${(httpSrv.address() as AddressInfo).port}`,
+        "runtime:sd-main": `http://127.0.0.1:${(sdSrv.address() as AddressInfo).port}`,
+      };
+
+      const cfg = parseHostConfig({
+        schemaVersion: 2,
+        dataRoot: join(tmp, "data"),
+        modelsDir: join(tmp, "models"),
+        recipeDirs: [recipesDir],
+        binaries: { llama: "/bin/true", sd: "/bin/true", "fake-http": "/bin/true" },
+        devices: { gpu0: { kind: "gpu", uuid: "GPU-0", freeMs: 0, freedMs: 100 }, cpu: { kind: "cpu", freeMs: 0, freedMs: 100 } },
+        policy: {
+          exclusivity: { mode: "shared", onConflict: "reject", idleReleaseMs: 60_000 },
+          scheduler: { holdMs: 20, chatLingerMs: 20, idleReturnMs: 5000, pollBackoffMs: [5, 10] },
+        },
+        runtimes: {
+          "sd-main": { adapter: "sd", binary: "sd", devices: ["gpu0"], backend: "cuda0" },
+          aux: { adapter: "llama-router", binary: "llama", devices: ["cpu"] },
+        },
+        enable: {
+          "solo-chat": { recipe: "t/llama-chat", devices: ["gpu0"], slots: { count: 1 } },
+          "solo-embed": { recipe: "t/llama-embed", devices: ["gpu0"], slots: { count: 1 } },
+          "role-only": { recipe: "t/llama-chat", devices: ["gpu0"], slots: { count: 1 } },
+          "child-pin": { recipe: "t/router-child", runtime: "aux", residency: "pinned" },
+          "child-swap": { recipe: "t/router-child", runtime: "aux", residency: "swap" },
+          "http-multi": { recipe: "t/http-all", devices: ["gpu0"] },
+          "demo-sd": { recipe: "t/sd", runtime: "sd-main" },
+        },
+        endpoints: {
+          openai: {
+            chat: { "solo-c": "solo-chat", "r-pin-c": "child-pin", "r-swap-c": "child-swap", "http-c": "http-multi" },
+            embeddings: { "solo-e": "solo-embed", "r-pin-e": "child-pin", "http-e": "http-multi" },
+            images: { "sd-i": "demo-sd" },
+            stt: { "r-stt": "child-pin", "http-stt": "http-multi" },
+            tts: { "r-tts": "child-pin", "http-tts": "http-multi" },
+          },
+          upstream: { sd: "sd-main", rawllama: "solo-chat", rawhttp: "http-multi" },
+          roles: { enhance: "role-only" },
+        },
+      }, join(tmp, "host.json"), { rootDir: tmp });
+
+      // Role target without chat alias preserves configDiagnostics warning.
+      assert.ok(configDiagnostics(cfg).some((w) => w.includes('role "enhance" -> "role-only" has no endpoints.openai.chat binding')));
+
+      const fakeEngines: EngineManager = {
+        async start(key): Promise<Instance> {
+          const kind = key === "runtime:sd-main" ? "sd" : key === "runtime:aux" ? "llama-router" : key.startsWith("http:") ? "http" : "llama";
+          const targetId = key.slice(key.indexOf(":") + 1);
+          const devices = kind === "llama-router" ? ["cpu"] : ["gpu0"];
+          return {
+            key, kind, targetId, devices, baseUrl: urls[key]!, headers: {},
+            proc: { name: key, pid: 1, startTime: "1", cmd: [key], startedAt: Date.now() },
+            exited: new Promise(() => {}),
+            dirtySlots: new Set(),
+          };
+        },
+        async stop() {},
+        async saveState() { return { tokens: 0, skipped: true }; },
+        async restoreState() { return 0; },
+        async unloadModel() {},
+        warmPageCache() {},
+        async runCli() { return { outputs: {}, durationMs: 1 }; },
+        async memory() { return { usedMiB: 0, totalMiB: 24_000, freeMiB: 24_000, ownPids: [], foreignPids: [] }; },
+      };
+
+      const store = new Store(join(tmp, "data/state.sqlite"));
+      const blobs = new Blobs(join(tmp, "data/blobs"));
+      const unavailable = new Map<string, string>();
+      const sched = new Scheduler(cfg, fakeEngines, noopLog, unavailable);
+      const enqueued: Array<{ key: string; lane?: string; groupKey?: string; modelId?: string }> = [];
+      const origEnqueue = sched.enqueue.bind(sched);
+      sched.enqueue = ((spec: Parameters<Scheduler["enqueue"]>[0]) => {
+        enqueued.push({ key: spec.key, lane: spec.lane, groupKey: spec.groupKey, modelId: spec.modelId });
+        return origEnqueue(spec);
+      }) as Scheduler["enqueue"];
+      sched.start();
+      const tasks = new Tasks(cfg, store, blobs, fakeEngines, sched, noopLog, unavailable);
+      const server = createHttpServer({
+        cfg, scheduler: sched,
+        gateway: new Gateway(cfg, sched, noopLog, unavailable),
+        audio: new Audio(cfg, sched, noopLog, unavailable),
+        images: new Images(cfg, tasks, blobs, unavailable, noopLog),
+        tasks, blobs, unavailable, log: noopLog, shutdown: () => {}, status: () => ({}),
+      });
+      await new Promise<void>((r) => server.listen(0, "127.0.0.1", () => r()));
+      const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+
+      const totalRunningLeases = () => sched.status().devices.reduce((n, d) => n + d.running.length, 0);
+      const assertNoRunningLeases = () => {
+        for (const d of sched.status().devices) {
+          assert.equal(d.running.length, 0, `leaked running lease on ${d.device}: ${JSON.stringify(d.running)}`);
+        }
+      };
+
+      const assertHttpDisconnect = async (opts: {
+        label: string;
+        target: string;
+        expectedKey: string;
+        path: string;
+        method?: string;
+        headers?: Record<string, string>;
+        body?: BodyInit;
+        verifyRecovery: () => Promise<void>;
+      }) => {
+        const g = armGate(opts.target);
+        const ac = new AbortController();
+        const reqPromise = fetch(`${base}${opts.path}`, {
+          method: opts.method ?? "POST",
+          headers: { "X-Client-Id": "c1", ...(opts.headers ?? {}) },
+          ...(opts.body !== undefined ? { body: opts.body } : {}),
+          signal: ac.signal,
+        });
+        // Prevent unhandled rejection if an assertion fails before awaiting reqPromise.
+        reqPromise.catch(() => {});
+        try {
+          await withTimeout(g.arrived, 1500, `${opts.label} upstream arrival`);
+          const active = sched.status().devices.flatMap((d) => d.running);
+          assert.ok(
+            active.some((r) => r.key === opts.expectedKey),
+            `${opts.label}: expected active lease for ${opts.expectedKey}, got ${JSON.stringify(active)}`,
+          );
+
+          ac.abort();
+          await withTimeout(
+            assert.rejects(reqPromise, (e: unknown) => e instanceof Error && e.name === "AbortError"),
+            1500,
+            `${opts.label} client abort`,
+          );
+
+          // Observe both upstream socket close and lease release BEFORE unlocking the gated upstream response.
+          await Promise.all([
+            withTimeout(g.closed, 1500, `${opts.label} upstream response close on disconnect`),
+            waitUntil(() => totalRunningLeases() === 0, 1500, `${opts.label} lease release while gated`),
+          ]);
+        } finally {
+          g.release();
+        }
+        assertNoRunningLeases();
+        await opts.verifyRecovery();
+      };
+
+      try {
+        // 1. All positive chat cells: standalone llama, router pinned child, router swap child, http.
+        const postChat = (model: string) =>
+          fetch(`${base}/v1/chat/completions`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json", "X-Client-Id": "c1" },
+            body: JSON.stringify({ model, messages: [{ role: "user", content: "hi" }] }),
+          });
+        assert.match(((await (await postChat("solo-c")).json()) as any).choices[0].message.content, /^from:llama-chat:/);
+        assert.match(((await (await postChat("r-pin-c")).json()) as any).choices[0].message.content, /^from:router:child-pin$/);
+        assert.equal(enqueued.at(-1)!.lane, "child-pin");
+        assert.match(((await (await postChat("r-swap-c")).json()) as any).choices[0].message.content, /^from:router:child-swap$/);
+        assert.deepEqual({ lane: enqueued.at(-1)!.lane, groupKey: enqueued.at(-1)!.groupKey }, { lane: "swap", groupKey: "child-swap" });
+        assert.match(((await (await postChat("http-c")).json()) as any).choices[0].message.content, /^from:http:http-c$/);
+
+        // 2. All positive embeddings cells: standalone llama, router child, http.
+        const postEmbed = (model: string) =>
+          fetch(`${base}/v1/embeddings`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json", "X-Client-Id": "c1" },
+            body: JSON.stringify({ model, input: "hello" }),
+          });
+        assert.equal(((await (await postEmbed("solo-e")).json()) as any).data[0].server, "llama-embed");
+        const rPinEmbed = (await (await postEmbed("r-pin-e")).json()) as any;
+        assert.equal(rPinEmbed.data[0].server, "router");
+        assert.equal(rPinEmbed.data[0].model, "child-pin");
+        assert.equal(enqueued.at(-1)!.lane, "child-pin");
+        assert.equal(((await (await postEmbed("http-e")).json()) as any).data[0].server, "http");
+
+        // 3. Images cell: sd-recipe via POST /v1/images/generations (with groupKey).
+        const imgRes = (await (
+          await fetch(`${base}/v1/images/generations`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json", "X-Client-Id": "c1" },
+            body: JSON.stringify({ model: "sd-i", prompt: "fox", size: "512x512" }),
+          })
+        ).json()) as { data: [{ b64_json: string }] };
+        assert.equal(Buffer.from(imgRes.data[0].b64_json, "base64").toString("utf8"), "PNG:fox");
+        assert.equal(enqueued.at(-1)!.groupKey, "demo-sd");
+
+        // 4. STT and TTS positive cells: router child AND http.
+        const wav = makeWav(0.2);
+        const postStt = (model: string) =>
+          fetch(`${base}/v1/audio/transcriptions?model=${model}`, {
+            method: "POST",
+            headers: { "Content-Type": "application/octet-stream", "X-Client-Id": "c1" },
+            body: new Uint8Array(wav),
+          });
+        assert.equal(((await (await postStt("r-stt")).json()) as any).text, "stt:router");
+        assert.equal(((await (await postStt("http-stt")).json()) as any).text, "stt:http");
+
+        const postTts = (model: string) =>
+          fetch(`${base}/v1/audio/speech`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json", "X-Client-Id": "c1" },
+            body: JSON.stringify({ model, input: "hi" }),
+          });
+        assert.equal(await (await postTts("r-tts")).text(), "tts:router");
+        assert.equal(await (await postTts("http-tts")).text(), "tts:http");
+
+        // 5. Upstream positive cells: sd runtime, standalone llama, multi-protocol http (with openai-images declared).
+        assert.equal(((await (await fetch(`${base}/upstream/sd/raw`, { headers: { "X-Client-Id": "c1" } })).json()) as any).server, "sd");
+        assert.equal(((await (await fetch(`${base}/upstream/rawllama/raw`, { headers: { "X-Client-Id": "c1" } })).json()) as any).server, "llama-chat");
+        assert.equal(((await (await fetch(`${base}/upstream/rawhttp/raw`, { headers: { "X-Client-Id": "c1" } })).json()) as any).server, "http");
+
+        // 6. Roles discovery without published alias + recorded call assertions.
+        const reg = (await (await fetch(`${base}/api/registry`)).json()) as { endpoints: { roles: Record<string, string> } };
+        assert.equal(reg.endpoints.roles.enhance, "role-only");
+        assert.ok(calls.some((c) => c.server === "router" && c.url === "/v1/chat/completions" && c.body?.model === "child-pin"));
+        assert.ok(calls.some((c) => c.server === "router" && c.url === "/v1/chat/completions" && c.body?.model === "child-swap"));
+        assert.ok(calls.some((c) => c.server === "router" && c.url === "/v1/embeddings" && c.body?.model === "child-pin"));
+        assert.ok(calls.some((c) => c.server === "router" && c.url === "/v1/audio/transcriptions"));
+        assert.ok(calls.some((c) => c.server === "router" && c.url === "/tts"));
+        assert.ok(calls.some((c) => c.server === "http" && c.url === "/v1/audio/speech"));
+        assert.ok(calls.some((c) => c.server === "sd" && c.url === "/sdcpp/v1/img_gen"));
+        assertNoRunningLeases();
+
+        // 7. Wrong-protocol negatives at HTTP dispatch (chat model rejected on embeddings, embed model rejected on chat).
+        assert.equal((await postChat("solo-e")).status, 404);
+        assert.equal((await postEmbed("solo-c")).status, 404);
+        assertNoRunningLeases();
+
+        // 8. Failure and disconnect cleanup for every distinct lease path + subsequent re-acquisition.
+        // 8a. Chat upstream error + gated client disconnect:
+        failNext = "http";
+        assert.equal((await postChat("http-c")).status, 500);
+        assertNoRunningLeases();
+        await assertHttpDisconnect({
+          label: "chat",
+          target: "http",
+          expectedKey: "http:http-multi",
+          path: "/v1/chat/completions",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ model: "http-c", messages: [{ role: "user", content: "abort" }] }),
+          verifyRecovery: async () => assert.equal((await postChat("http-c")).status, 200),
+        });
+
+        // 8b. Embeddings upstream 500 + gated client disconnect:
+        failNext = "http";
+        assert.equal((await postEmbed("http-e")).status, 500);
+        assertNoRunningLeases();
+        await assertHttpDisconnect({
+          label: "embeddings",
+          target: "http",
+          expectedKey: "http:http-multi",
+          path: "/v1/embeddings",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ model: "http-e", input: "abort" }),
+          verifyRecovery: async () => assert.equal((await postEmbed("http-e")).status, 200),
+        });
+
+        // 8c. STT failure + gated client disconnect:
+        failNext = "http";
+        assert.equal((await postStt("http-stt")).status, 502);
+        assertNoRunningLeases();
+        await assertHttpDisconnect({
+          label: "stt",
+          target: "http",
+          expectedKey: "http:http-multi",
+          path: "/v1/audio/transcriptions?model=http-stt",
+          headers: { "Content-Type": "application/octet-stream" },
+          body: new Uint8Array(wav),
+          verifyRecovery: async () => assert.equal((await postStt("http-stt")).status, 200),
+        });
+
+        // 8d. TTS failure + gated client disconnect:
+        failNext = "http";
+        assert.equal((await postTts("http-tts")).status, 502);
+        assertNoRunningLeases();
+        await assertHttpDisconnect({
+          label: "tts",
+          target: "http",
+          expectedKey: "http:http-multi",
+          path: "/v1/audio/speech",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ model: "http-tts", input: "abort" }),
+          verifyRecovery: async () => assert.equal((await postTts("http-tts")).status, 200),
+        });
+
+        // 8e. Durable SD image disconnect cancellation:
+        // Wait for job registration (first GET /jobs/<id>), abort client, require POST /jobs/<id>/cancel
+        // while keeping status nonterminal and verifying the SD lease remains held until terminal "cancelled".
+        {
+          let resolveTerminal!: (s: "cancelled" | "completed") => void;
+          const releaseTerminal = new Promise<"cancelled" | "completed">((r) => (resolveTerminal = r));
+          let notifyPolled!: (jobId: string) => void;
+          const polled = new Promise<string>((r) => (notifyPolled = r));
+          let notifyCancelled!: (jobId: string) => void;
+          const cancelledAtSd = new Promise<string>((r) => (notifyCancelled = r));
+
+          nextSdHold = {
+            onPoll: (id) => notifyPolled(id),
+            onCancel: (id) => notifyCancelled(id),
+            releaseTerminal,
+          };
+
+          const acImg = new AbortController();
+          const idemCancel = "img-cancel-owned-1";
+          const pImgAbort = fetch(`${base}/v1/images/generations`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json", "X-Client-Id": "c1", "Idempotency-Key": idemCancel },
+            body: JSON.stringify({ model: "sd-i", prompt: "abort-img", size: "512x512" }),
+            signal: acImg.signal,
+          });
+          pImgAbort.catch(() => {});
+
+          try {
+            const jobId = await withTimeout(polled, 2000, "sd job poll registration");
+            const activeBeforeAbort = sched.status().devices.find((d) => d.device === "gpu0")!.running;
+            assert.ok(activeBeforeAbort.some((r) => r.key === "runtime:sd-main"), "SD lease must be active while job is generating");
+
+            acImg.abort();
+            await withTimeout(
+              assert.rejects(pImgAbort, (e: unknown) => e instanceof Error && e.name === "AbortError"),
+              1500,
+              "images client abort",
+            );
+
+            const cancelledJobId = await withTimeout(cancelledAtSd, 1500, `POST /sdcpp/v1/jobs/${jobId}/cancel`);
+            assert.equal(cancelledJobId, jobId);
+            assert.ok(
+              calls.some((c) => c.server === "sd" && c.url === `/sdcpp/v1/jobs/${jobId}/cancel`),
+              "recorded SD calls must include job cancel",
+            );
+
+            // While fake sd-server keeps the job nonterminal ("generating"), the SD lease must still protect gpu0.
+            const activeDuringCancel = sched.status().devices.find((d) => d.device === "gpu0")!.running;
+            assert.ok(
+              activeDuringCancel.some((r) => r.key === "runtime:sd-main"),
+              "SD lease must protect device until native job reaches terminal state",
+            );
+
+            resolveTerminal("cancelled");
+            await waitUntil(
+              () => store.taskByKey("c1", `openai-images:${idemCancel}`)?.state === "cancelled" && totalRunningLeases() === 0,
+              2000,
+              "durable SD task cancelled state and lease release",
+            );
+          } finally {
+            resolveTerminal("cancelled");
+          }
+          assertNoRunningLeases();
+
+          // Subsequent render succeeds on the same SD runtime.
+          const afterCancelRes = await fetch(`${base}/v1/images/generations`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json", "X-Client-Id": "c1" },
+            body: JSON.stringify({ model: "sd-i", prompt: "after-abort", size: "512x512" }),
+          });
+          assert.equal(afterCancelRes.status, 200);
+
+          // Replay ownership control: an attached replay disconnecting must not cancel the owner's job.
+          let resolveOwnerTerminal!: (s: "cancelled" | "completed") => void;
+          const releaseOwnerTerminal = new Promise<"cancelled" | "completed">((r) => (resolveOwnerTerminal = r));
+          let pollCount = 0;
+          let notifyFirstPoll!: () => void;
+          const firstPoll = new Promise<void>((r) => (notifyFirstPoll = r));
+          let notifyPostAbortPoll!: () => void;
+          let postAbortArmed = false;
+          const postAbortPoll = new Promise<void>((r) => (notifyPostAbortPoll = r));
+          let replayCancelSeen = false;
+
+          nextSdHold = {
+            onPoll: () => {
+              pollCount++;
+              if (pollCount === 1) notifyFirstPoll();
+              if (postAbortArmed) notifyPostAbortPoll();
+            },
+            onCancel: () => {
+              replayCancelSeen = true;
+            },
+            releaseTerminal: releaseOwnerTerminal,
+          };
+
+          const idemReplay = "img-replay-owned-1";
+          const ownerReq = fetch(`${base}/v1/images/generations`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json", "X-Client-Id": "c1", "Idempotency-Key": idemReplay },
+            body: JSON.stringify({ model: "sd-i", prompt: "owner-keeps-running", size: "512x512" }),
+          });
+          try {
+            await withTimeout(firstPoll, 2000, "owner SD job poll");
+            const acReplay = new AbortController();
+            const replayReq = fetch(`${base}/v1/images/generations`, {
+              method: "POST",
+              headers: { "Content-Type": "application/json", "X-Client-Id": "c1", "Idempotency-Key": idemReplay },
+              body: JSON.stringify({ model: "sd-i", prompt: "owner-keeps-running", size: "512x512" }),
+              signal: acReplay.signal,
+            });
+            replayReq.catch(() => {});
+            // Give the replay HTTP request a brief moment to attach to tasks.wait before aborting.
+            await new Promise((r) => setTimeout(r, 30));
+            postAbortArmed = true;
+            acReplay.abort();
+            await withTimeout(
+              assert.rejects(replayReq, (e: unknown) => e instanceof Error && e.name === "AbortError"),
+              1500,
+              "replay abort",
+            );
+            await withTimeout(postAbortPoll, 1500, "poll after replay disconnect");
+            assert.equal(replayCancelSeen, false, "attached replay disconnect must not cancel owner's SD job");
+            resolveOwnerTerminal("completed");
+            const ownerRes = await withTimeout(ownerReq, 2000, "owner render completion");
+            assert.equal(ownerRes.status, 200);
+          } finally {
+            resolveOwnerTerminal("completed");
+          }
+          assertNoRunningLeases();
+        }
+
+        // 8f. Upstream failure + gated client disconnect:
+        failNext = "http";
+        assert.equal((await fetch(`${base}/upstream/rawhttp/raw`, { headers: { "X-Client-Id": "c1" } })).status, 500);
+        assertNoRunningLeases();
+        await assertHttpDisconnect({
+          label: "upstream",
+          target: "http",
+          expectedKey: "http:http-multi",
+          path: "/upstream/rawhttp/raw",
+          method: "GET",
+          verifyRecovery: async () =>
+            assert.equal((await fetch(`${base}/upstream/rawhttp/raw`, { headers: { "X-Client-Id": "c1" } })).status, 200),
+        });
+      } finally {
+        server.close();
+        await tasks.shutdown();
+        await sched.shutdown();
+        store.close();
+        soloChatSrv.close();
+        soloEmbedSrv.close();
+        routerSrv.close();
+        httpSrv.close();
+        sdSrv.close();
+      }
+    } finally {
       rmSync(tmp, { recursive: true, force: true });
     }
   });

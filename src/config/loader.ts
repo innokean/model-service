@@ -2094,60 +2094,85 @@ export function parseHostConfig(
   };
 
   for (const [modelId, target] of Object.entries(endpoints.openai.chat)) {
-    if (!canServeChat(enabled[target])) {
+    const e = Object.hasOwn(enabled, target) ? enabled[target] : undefined;
+    if (!canServeChat(e)) {
       throw new ConfigError(
         `endpoints.openai.chat.${modelId}: "${target}" is not an enabled chat-capable entry`,
       );
     }
   }
   for (const [modelId, target] of Object.entries(endpoints.openai.embeddings)) {
-    if (!canServeEmbeddings(enabled[target])) {
+    const e = Object.hasOwn(enabled, target) ? enabled[target] : undefined;
+    if (!canServeEmbeddings(e)) {
       throw new ConfigError(
         `endpoints.openai.embeddings.${modelId}: "${target}" is not an enabled embeddings-capable entry`,
       );
     }
   }
   for (const [modelId, target] of Object.entries(endpoints.openai.stt)) {
-    const e = enabled[target];
-    const ok =
-      (e?.adapter === "llama-router-model" && !!e.capabilities.stt) ||
-      (e?.adapter === "http" && e.protocols.includes("openai-stt"));
-    if (!ok)
+    const e = Object.hasOwn(enabled, target) ? enabled[target] : undefined;
+    if (!canServeStt(e)) {
       throw new ConfigError(
-        `endpoints.openai.stt.${modelId}: "${target}" does not provide STT`,
+        e
+          ? `endpoints.openai.stt.${modelId}: "${target}" does not provide STT`
+          : `endpoints.openai.stt.${modelId}: unknown target "${target}"; does not provide STT`,
       );
+    }
   }
   for (const [modelId, target] of Object.entries(endpoints.openai.tts)) {
-    const e = enabled[target];
-    const ok =
-      (e?.adapter === "llama-router-model" && !!e.capabilities.tts) ||
-      (e?.adapter === "http" && e.protocols.includes("openai-tts"));
-    if (!ok)
+    const e = Object.hasOwn(enabled, target) ? enabled[target] : undefined;
+    if (!canServeTts(e)) {
       throw new ConfigError(
-        `endpoints.openai.tts.${modelId}: "${target}" does not provide TTS`,
+        e
+          ? `endpoints.openai.tts.${modelId}: "${target}" does not provide TTS`
+          : `endpoints.openai.tts.${modelId}: unknown target "${target}"; does not provide TTS`,
       );
+    }
   }
   for (const [modelId, target] of Object.entries(endpoints.openai.images)) {
-    const e = enabled[target];
-    const ok =
-      e?.adapter === "sd-recipe" ||
-      (e?.adapter === "http" && e.protocols.includes("openai-images"));
-    if (!ok)
+    const e = Object.hasOwn(enabled, target) ? enabled[target] : undefined;
+    if (!canServeImages(e)) {
+      if (!e) {
+        throw new ConfigError(
+          `endpoints.openai.images.${modelId}: unknown target "${target}"; must be an enabled sd-recipe`,
+        );
+      }
+      if (e.adapter === "http") {
+        throw new ConfigError(
+          `endpoints.openai.images.${modelId}: "${target}" is an http entry${e.protocols.includes("openai-images") ? ' (protocol "openai-images" is not supported on /v1/images/generations yet)' : ""}; /v1/images/generations requires an enabled sd-recipe`,
+        );
+      }
       throw new ConfigError(
-        `endpoints.openai.images.${modelId}: "${target}" does not provide image generation`,
+        `endpoints.openai.images.${modelId}: "${target}" (adapter "${e.adapter}") must be an enabled sd-recipe`,
       );
+    }
   }
   for (const [name, target] of Object.entries(endpoints.upstream)) {
-    const rt = runtimes[target];
-    const en = enabled[target];
-    if (!rt && (!en || (en.adapter !== "http" && en.adapter !== "llama"))) {
+    const res = resolveUpstreamTarget(runtimes, enabled, target);
+    if (!res.ok) {
+      if (res.reason === "llama-router") {
+        throw new ConfigError(
+          `endpoints.upstream.${name}: "${target}" is a llama-router runtime and cannot be targeted by raw upstream; publish a supported operation (endpoints.openai.chat, embeddings, stt, or tts) mapped to a hosted child entry instead`,
+        );
+      }
+      if (res.reason === "router-child") {
+        throw new ConfigError(
+          `endpoints.upstream.${name}: "${target}" is a llama-router-model child and cannot be targeted by raw upstream; publish a supported operation (endpoints.openai.chat, embeddings, stt, or tts) mapped to "${target}" instead`,
+        );
+      }
+      if (res.reason === "unknown") {
+        throw new ConfigError(
+          `endpoints.upstream.${name}: unknown target "${target}"; expected an sd runtime or an enabled http/llama entry`,
+        );
+      }
       throw new ConfigError(
-        `endpoints.upstream.${name}: "${target}" is not a proxyable runtime or HTTP/llama entry`,
+        `endpoints.upstream.${name}: "${target}" (adapter "${res.adapter}") is not a proxyable sd runtime or HTTP/llama entry`,
       );
     }
   }
   for (const [role, target] of Object.entries(endpoints.roles)) {
-    if (!canServeChat(enabled[target])) {
+    const e = Object.hasOwn(enabled, target) ? enabled[target] : undefined;
+    if (!canServeChat(e)) {
       throw new ConfigError(
         `endpoints.roles.${role}: "${target}" is not an enabled chat-capable entry`,
       );
@@ -2237,6 +2262,69 @@ export function canServeEmbeddings(
     return e.capabilities.embeddings === true;
   if (e.adapter === "http") return e.protocols.includes("openai-embeddings");
   return false;
+}
+
+/** Whether an enabled entry can answer `/v1/images/generations` (currently `sd-recipe` targets only). */
+export function canServeImages(
+  e: EnabledEntry | undefined,
+): e is EnabledSdRecipe {
+  return e?.adapter === "sd-recipe";
+}
+
+/** Whether an enabled entry can answer `/v1/audio/transcriptions`. */
+export function canServeStt(
+  e: EnabledEntry | undefined,
+): e is EnabledLlamaRouterModel | EnabledHttp {
+  if (!e) return false;
+  if (e.adapter === "llama-router-model") return !!e.capabilities.stt;
+  if (e.adapter === "http") return e.protocols.includes("openai-stt");
+  return false;
+}
+
+/** Whether an enabled entry can answer `/v1/audio/speech`. */
+export function canServeTts(
+  e: EnabledEntry | undefined,
+): e is EnabledLlamaRouterModel | EnabledHttp {
+  if (!e) return false;
+  if (e.adapter === "llama-router-model") return !!e.capabilities.tts;
+  if (e.adapter === "http") return e.protocols.includes("openai-tts");
+  return false;
+}
+
+export type UpstreamTargetResolution =
+  | { ok: true; engineKey: string; unavailableKey: string }
+  | {
+      ok: false;
+      reason: "unknown" | "llama-router" | "router-child" | "non-proxyable";
+      adapter?: string;
+    };
+
+/**
+ * Shared raw-upstream target resolver for config validation and `/upstream/<name>/*` dispatch.
+ * If a runtime matches `target`, only `sd` runtimes are proxyable (never falling through to an
+ * enabled entry). Otherwise only standalone `llama` and `http` entries are proxyable.
+ */
+export function resolveUpstreamTarget(
+  runtimes: Record<string, RuntimeSpec>,
+  enabled: Record<string, EnabledEntry>,
+  target: string,
+): UpstreamTargetResolution {
+  const rt = Object.hasOwn(runtimes, target) ? runtimes[target] : undefined;
+  if (rt) {
+    if (rt.adapter === "sd") {
+      return { ok: true, engineKey: `runtime:${rt.id}`, unavailableKey: `runtime:${rt.id}` };
+    }
+    return { ok: false, reason: "llama-router", adapter: rt.adapter };
+  }
+  const en = Object.hasOwn(enabled, target) ? enabled[target] : undefined;
+  if (!en) return { ok: false, reason: "unknown" };
+  if (en.adapter === "http" || en.adapter === "llama") {
+    return { ok: true, engineKey: `${en.adapter}:${en.id}`, unavailableKey: en.id };
+  }
+  if (en.adapter === "llama-router-model") {
+    return { ok: false, reason: "router-child", adapter: en.adapter };
+  }
+  return { ok: false, reason: "non-proxyable", adapter: en.adapter };
 }
 
 /** Advertised context window for a llama entry (subtracts sideReserve when shared across multiple slots). */

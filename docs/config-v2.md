@@ -418,7 +418,7 @@ For any local HTTP inference server (vLLM, whisper-server, audio.cpp, ComfyUI, e
 ```
 
 - Substitutes `{port}`, `{file:<key>}`, `{fileDir:<key>}`, `{dataRoot}` safely (argv array, never shell-interpolated).
-- Always accessible via `/upstream/<endpoint-id>/*` under scheduler lease control, plus any declared standard protocol translator (`openai-chat`, `openai-embeddings`, `openai-stt`, `openai-tts`, `openai-images`).
+- Reachable raw at `/upstream/<name>/*` only when explicitly bound under `endpoints.upstream.<name>` (a recipe's `"upstream"` protocol declaration alone does not create a public route), plus any declared supported OpenAI protocol translator bound under `endpoints.openai.*` (`openai-chat`, `openai-embeddings`, `openai-stt`, `openai-tts`). `openai-images` is accepted as a recipe protocol declaration, **but `POST /v1/images/generations` (`endpoints.openai.images`) currently supports `sd-recipe` targets only**: binding an `http` entry under `endpoints.openai.images` is rejected at configuration load, so publish HTTP image servers via `endpoints.upstream` instead.
 
 ### 5.5 `cli` (One-Shot Task CLI Engine)
 
@@ -501,13 +501,15 @@ Configured under `policy.pins` (`defaultTtlMs`, default `120000`; `maxTtlMs`, de
 
 The `endpoints` block decouples public API names from internal enabled recipe IDs:
 
-- `endpoints.openai.chat`: maps OpenAI `model` IDs (and optional aliases) → enabled `llama` or `http` IDs.
-- `endpoints.openai.embeddings`: maps embedding model IDs → enabled IDs.
-- `endpoints.openai.stt` / `tts`: maps audio IDs → enabled `llama-router-model` or `http` IDs.
+- `endpoints.openai.chat`: maps OpenAI `model` IDs (and optional aliases) → enabled standalone `llama` (without `embeddings: true`), `llama-router-model` with `capabilities.chat: true`, or `http` declaring `openai-chat`.
+- `endpoints.openai.embeddings`: maps embedding model IDs → enabled standalone `llama` (`embeddings: true`), `llama-router-model` with `capabilities.embeddings: true`, or `http` declaring `openai-embeddings`.
+- `endpoints.openai.stt` / `tts`: maps audio IDs → enabled `llama-router-model` (with `stt` / `tts` capability) or `http` declaring `openai-stt` / `openai-tts`.
 - `endpoints.openai.images`: OpenAI `POST /v1/images/generations` bindings → enabled `sd-recipe` IDs (listed in `GET /v1/models` with `capabilities: ["image_generation"]`). Accepts `prompt` (required), `model` (defaults to first binding), `n` (1–16), `size` (`"auto"` or `"<W>x<H>"` within recipe `limits.maxPixels`), `response_format` (`"b64_json"` default or `"url"`), optional `seed` and `lora` extensions, and optional `Idempotency-Key` header; delegates synchronously to `/api/tasks`.
+  - *Exception & migration:* HTTP entries (even those declaring `openai-images`) are rejected at validation under `endpoints.openai.images`. Remove any `endpoints.openai.images` binding pointing to an `http` entry and route raw requests through `endpoints.upstream` instead; valid `chat` or `upstream` bindings on a multi-protocol HTTP entry remain usable. (Edit-only `sd-recipe` bindings with `modes: ["edit"]` remain loadable for now.)
 - `lora` request extension (`POST /v1/chat/completions`, `POST /v1/images/generations`, `POST /api/tasks` with `kind: "sd"`): `[{ "id": "<adapter id>", "strength": 0.8 }]` (chat clients may say `scale`), at most 4 per request, ids from the model's `loras` list in `GET /v1/models` / `GET /api` / `GET /api/registry` (`id`, `strength`, `range`, `available`, `reason`). Omitted `strength` uses the recipe default; `[]` or an absent field means the base model; naming an adapter on a model that declares none, an unknown or unavailable id, or an out-of-range strength is a 400. Chat requests are rewritten to llama-server's positional `[{ id: <index>, scale }]` form; sd tasks store the resolved strengths so a replay renders the same image.
 - Runtime discovery: `GET /` and `GET /api` return a compact JSON index of live routes, capabilities, and `X-Client-Id` exclusivity metadata; `GET /openapi.json` serves an OpenAPI 3.1.0 schema populated with the active config's model and recipe IDs.
-- `endpoints.upstream`: maps `/upstream/<name>/*` → enabled `runtime` or `http`/`llama` IDs (acquires scheduler lease, loads engine if needed, proxies raw HTTP).
+- `endpoints.upstream`: maps `/upstream/<name>/*` → `sd` runtime, standalone `llama`, or `http` IDs (acquires scheduler lease, loads engine if needed, proxies raw HTTP).
+  - *Exception & migration:* `llama-router` runtimes and `llama-router-model` child entries are rejected at validation because raw passthrough supplies no child ID or router lane (`swap` or child ID). Publish a supported OpenAI operation (`endpoints.openai.chat`, `embeddings`, `stt`, or `tts`) mapped to the hosted child entry instead.
 - `endpoints.roles`: app-specific role hints (e.g., `judge`, `enhance:qwen-t2i`) advertised via `GET /api/registry`; every target must be an enabled chat-capable entry (same predicate as `endpoints.openai.chat`). `npm run setup -- check` warns when a role target has no chat alias.
 - `GET /api/registry` lists standalone `llama` entries under `profiles` and router-hosted models under `routerModels` (`id`, `runtime`, `devices`, `residency`, `chat`, `embeddings`, `context`, `unavailable`).
 - `npm run setup -- recipes publish <entry> --chat <public-id>` (or `--embeddings|--stt|--tts|--images`) writes one `endpoints.openai.*` binding without touching `enable`; `--force` re-points an id that already maps elsewhere; `recipes unpublish <public-id>` removes it.
