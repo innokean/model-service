@@ -125,8 +125,9 @@ Explore the live server at any time without reading source code:
 
 - `GET /` or `GET /api`: compact JSON index of routes, capabilities, enabled models/recipes (including chat `roles`), and `X-Client-Id` exclusivity metadata.
 - `GET /openapi.json`: OpenAPI 3.1 schema populated with the active config's models and recipes.
-- `GET /api/registry` and `GET /api/status`: detailed device/runtime/recipe metadata and live scheduler state.
-- OpenAI-compatible endpoints: `GET /v1/models`, `POST /v1/chat/completions`, `POST /v1/embeddings`, `POST /v1/images/generations`, `POST /v1/audio/transcriptions`, `POST /v1/audio/speech`. Chat and embeddings calls take a priority class via `X-Priority` or a `model` suffix (`<id>:chat|interactive|batch`); `:interactive` consults another model without changing the model the GPU returns to when idle. Chat, image, and sd task requests accept a `lora` list naming adapters from the model's `loras` record in `GET /v1/models`.
+- `GET /api/registry`: choose a public `id` from `operations.chat`, `embeddings`, `images`, `stt`, or `tts`. The same name can point to different engines for different operations. Check `available` on that row; use `GET /api/status` for residency, queues and client ownership. See [endpoint bindings and discovery](docs/config-v2.md#8-endpoints--extensions).
+- OpenAI-compatible endpoints: `GET /v1/models`, `POST /v1/chat/completions`, `POST /v1/embeddings`, `POST /v1/images/generations`, `POST /v1/audio/transcriptions`, `POST /v1/audio/speech`. Set `X-Priority` on chat or embeddings calls (`chat`, `interactive`, `batch`). Where the operation advertises `loras`, select adapters per request with `lora`.
+- Publish router models through supported OpenAI operations on the hosted child. Raw `/upstream` routes cannot select a router child. The OpenAI images endpoint requires an SD recipe; expose other HTTP image servers through an explicit `/upstream` binding.
 - Durable async tasks, blobs, and residency pins: `POST /api/tasks` (image generate/edit and CLI recipes; requires `X-Client-Id`), `GET /api/tasks/{id}/wait`, `PUT`/`GET /api/blobs/{sha256}`, `/api/pins` (TTL/SSE-held residency pins), plus scheduled `/upstream/<name>/*` passthrough.
 
 ### Agent harnesses (OpenCode, Hermes, etc.)
@@ -137,7 +138,7 @@ Give agent clients [AGENTS.client.md](AGENTS.client.md) so they discover the API
 
 ### Multiple models in OpenCode
 
-One provider, several models, one `X-Client-Id`. Keep the primary model as the default and add a specialist (here `medgemma-2-26b-a4b`, published as the alias `medical`) as a second entry plus an `:interactive` variant for side consults:
+Set `MODEL_SERVICE_CLIENT_ID` before launching OpenCode as shown above. For OpenCode versions using the `provider`/`options` format, keep the primary model as the default and add a specialist (here `medgemma-2-26b-a4b`, published as `medical`) plus a client-side `:interactive` variant for consults:
 
 ```jsonc
 // ~/.config/opencode/opencode.jsonc
@@ -146,7 +147,7 @@ One provider, several models, one `X-Client-Id`. Keep the primary model as the d
     "model-service": {
       "npm": "@ai-sdk/openai-compatible",
       "name": "model-service",
-      "options": { "baseURL": "http://127.0.0.1:8095/v1", "timeout": false, "headers": { "X-Client-Id": "opencode" } },
+      "options": { "baseURL": "http://127.0.0.1:8095/v1", "timeout": false, "headers": { "X-Client-Id": "{env:MODEL_SERVICE_CLIENT_ID}" } },
       "models": {
         "qwen3.8-27b": { "name": "Qwen3.8 27B", "limit": { "context": 65536, "output": 16384 } },
         "medical": { "name": "MedGemma", "limit": { "context": 32768, "output": 8192 } },
@@ -157,8 +158,21 @@ One provider, several models, one `X-Client-Id`. Keep the primary model as the d
 }
 ```
 
-- Selecting `medical` makes it the model the GPU returns to when idle (class `chat`); selecting `medical:interactive` swaps the GPU for that request and returns to Qwen afterwards. Both models share the same `X-Client-Id`, so the swap never trips exclusivity. To let a different client (another harness, `translate-studio`, an ad hoc CLI) use the CPU or a second GPU while the primary session holds `gpu0`, set `policy.exclusivity.mode` to `"per-device"` (see `docs/config-v2.md` §7).
+- With Qwen as the last chat, selecting `medical` changes the preferred idle return target. Selecting `medical:interactive` preserves Qwen as the target, provided the host publishes only `medical`. An exact published name wins over suffix parsing.
+- For a **strict HTTP upstream**, send `model: "medical"` and `X-Priority: interactive` on the consult alone. The gateway forwards the original model string to generic HTTP chat servers, which may reject `medical:interactive`. If the harness only supports provider-wide headers, keep the primary provider at its default priority and use a separate provider for consults with the same `X-Client-Id`.
+- To let a different client use another device while the harness holds `gpu0`, set `policy.exclusivity.mode` to `"per-device"` (see `docs/config-v2.md` §7).
 - Placement trade-off: a specialist placed on `gpu0` next to the primary model swaps it out (15–60 s each way); a small specialist attached to the `aux` router on a second GPU runs alongside it with no swap.
+
+### Render, consult a judge, then resume coding
+
+Keep one `X-Client-Id` across the harness and its tools. For example, with `primary` and `judge` published for chat and an enabled SD recipe:
+
+1. Stream a normal `chat` turn on `primary` with `X-Session-Id: main-42`. Reassemble the tool call, including its ID and argument fragments, and finish reading the stream before waiting for the GPU.
+2. Submit the requested image to `POST /api/tasks` with `kind: "sd"`, the enabled `recipe` ID, `prompt`, `width`, `height`, `priority: "interactive"`, `sessionId: "main-42"` and a new `idempotencyKey`. Wait for `committed`, download the image blob and save its seed before acknowledging the task.
+3. Ask `judge` for feedback with `X-Priority: interactive` and a separate `X-Session-Id`. For visual review, supply the image in a format the judge accepts. A local blob ID alone does not send pixels. If needed, submit a revised render with a new key.
+4. Resume `primary` on `main-42` with the original ordered messages and tools, the assistant's tool call and a `tool` message matching its `tool_call_id`. Include the actual result in that message.
+
+The judge can claim multiple devices without becoming the preferred chat. A fresh HTTP chat session does not trigger an eager reload after each render. The next request can switch engines directly, or the scheduler can return to the preferred chat after `idleReturnMs`. The harness preserves history; a successful resume does not imply that the engine restored its KV cache.
 
 ## Other commands
 

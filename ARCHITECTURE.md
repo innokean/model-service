@@ -155,7 +155,7 @@ endpoints.roles
 
 ### 4.5 Roles
 
-Roles exist because some applications need to choose a model for a job type rather than by name: "which model enhances prompts for this style?", "which model is the prompt engineer?". A role is a published hint: a name, mapped to an enabled chat-capable entry, listed in discovery. The service checks that the mapping is valid and exposes it; the application reads the mapping and then sends ordinary requests to the named entry.
+A role such as `enhance:<style>` maps to an enabled chat-capable entry. The client finds the role in `GET /api/registry` under `operations.chat[].roles` and sends the row's public `id` as `model`. A role alone does not publish an endpoint. If the entry has no chat alias, the role appears only in `endpoints.roles`.
 
 The service deliberately does not route by role. If it did, every application's notion of a role would have to be encoded in the service, and the service would become an application-specific router. Keeping roles as validated metadata keeps the service general: a new application can define new roles in the host file and read them back without any code change.
 
@@ -164,8 +164,8 @@ The service deliberately does not route by role. If it did, every application's 
 Discovery is derived entirely from the configuration and from an offline availability check:
 
 - The index lists every route with its purpose, the exclusivity mode, and which capabilities are configured.
-- The models list shows each published id with its description, tags, context size, declared LoRA adapters, and whether it is available right now (with a reason if not: missing binary, missing file, missing link, missing adapter).
-- The registry lists enabled entries, runtimes, roles, and upstreams in full.
+- `GET /v1/models` keeps a compatibility view that can merge several operations under one name. For example, a shared chat and embedding ID shows chat availability.
+- `GET /api/registry` lists enabled entries, runtimes, roles and upstreams. Its `operations` arrays expose each published alias separately per operation. Configuration validation checks whether the target supports that route. Discovery and dispatch then check the entry's availability first and its backing runtime's second. A positive result does not reserve devices or guarantee admission. See [endpoint rules and discovery](docs/config-v2.md#8-endpoints--extensions).
 - The OpenAPI document reflects the active configuration, so a generated client knows the real model names and parameters.
 - Status shows live state: which engine owns which device, what is queued, which client holds what.
 
@@ -271,7 +271,9 @@ A lease is the scheduler's promise that a specific engine is resident on its dev
 
 Lanes bound concurrency. A chat engine with two slots can hold two leases; the image runtime holds one; the router holds one per pinned model plus one on the shared swap lane. A request for a lane that is busy waits even though the engine is resident.
 
-**Slot routing.** For chat engines with several slots the gateway follows a *tools-on-0* policy: a conversation that carries tool definitions is bound to slot 0 and keeps it, while conversations without tools and side calls (summaries, title generation) go to slot 1. The point is cache locality: a tool-using session reuses its own KV cache instead of being evicted by unrelated short calls. The session is identified by an explicit header or, failing that, by a hash of the system prompt and the first user message, which is stable across turns of the same conversation.
+**Slot routing.** Standalone `llama` entries can opt into `tools-on-0`. With multiple slots, the gateway favors the owning tool conversation on slot 0 and sends requests without tools to slot 1. It identifies the conversation by `X-Session-Id`, falling back to a hash of the first system or developer message and the first user message. Slot routing promotes cache reuse; saving slot 0 across switches is a separate opt-in.
+
+**Managed HTTP chat.** The scheduler still leases the configured devices, but the upstream controls its own KV cache. The gateway preserves the caller's streaming choice and does not inject `id_slot` or `cache_prompt` or forward `X-Session-Id`. The harness must supply the conversation on each turn, even when the same engine returns.
 
 ### 6.4 Level 3: client exclusivity
 
@@ -338,9 +340,10 @@ The rule evaluates each clause in order and the first applicable one wins per de
                  (15 s), or holdRemoteMs (10 min) if every dependency runs on
                  other devices, rather than switching away and back.
 
- 4. Eager return a job finished for a session whose chat model is known →
-                 return the device to that model immediately instead of
-                 waiting for the idle timer.
+ 4. Eager return a job finished for a registered session with no more
+                 work for that job on the session's devices → request
+                 return without waiting for the idle timer. Only a
+                 standalone llama chat on lane 0 registers a session.
 
  5. Switch       waiting work needs a different engine → switch to the
                  highest-class, oldest waiting demand. Batch work waits
@@ -523,7 +526,7 @@ How the intended uses map onto the pieces above.
 
 **Coding harness with a default model and a medical detour.** The harness is a client with its own id. `qwen` is the home of gpu0 and has slot persistence. The harness sends its normal chat to `qwen`. For a medical question it sends a request to `medical:interactive`. The rule switches gpu0 to the medical model (saving qwen's slots), serves the answer, and since the class was interactive does not record it as lastChat; 90 s later, or immediately when the next `qwen` chat arrives, gpu0 is back on qwen with its cache restored. No service configuration mentions the harness; the harness only needed to know the two published names, which it read from discovery.
 
-**Art studio.** A client that renders with the image runtime on gpu1 and enhances prompts with a chat model. The host publishes `enhance:<style>` roles pointing at enabled chat entries; the studio reads the roles and sends ordinary chat requests. Renders are durable tasks with a session id, so when the studio's enhancer detour finishes, the device returns eagerly to the studio's chat model. Under `per-device` exclusivity the studio holds gpu1 while a harness holds gpu0.
+**Art studio.** The studio selects an `enhance:<style>` chat alias and submits durable renders on gpu1. With an HTTP enhancer, a matching task `sessionId` alone does not bring the enhancer back after every image. The next render can reuse the resident image engine. A new chat request can switch back on demand, or the scheduler can return to `lastChat` after the idle delay. Under `per-device` exclusivity a separate harness can hold gpu0 while the studio uses gpu1.
 
 **Translation studio.** Translation runs on the CPU device as a standalone chat engine, published as `translate`. It never competes with the GPUs and under `per-device` it can be owned by its own client.
 
