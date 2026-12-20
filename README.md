@@ -47,7 +47,7 @@ Finally, point your harness to the service. Here is an example configuration for
   "provider": {
     "model-service": {
       "npm": "@ai-sdk/openai-compatible",
-      "name": "Model Service backend",
+      "name": "Model Service",
       "options": { "baseURL": "http://127.0.0.1:8095/v1", "timeout": false },
       "models": {
         "qwen3.8-27b": { "name": "Qwen3.8-27B", "limit": { "context": 114688, "output": 16384 }, "attachment": true }

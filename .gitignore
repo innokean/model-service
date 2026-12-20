@@ -8,6 +8,7 @@ node_modules/
 !.env.example
 /models/
 /config/*.local.json
+/tools/hf/uv.lock
 /recipes.local/
 *.service.local
 .cache/
