@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import type { Blobs } from "./blobs.ts";
-import { canServeImages, LoraRequestError, loraView, validateLoraSelection } from "./config/loader.ts";
+import { entryAvailability, listOperationBindings, LoraRequestError, loraView, resolveOperationBinding, validateLoraSelection } from "./config/loader.ts";
 import type { EnabledSdRecipe, LoraSelection, ResolvedConfig, SdRuntimeSpec } from "./config/types.ts";
 import type { Log } from "./log.ts";
 import { RejectedError } from "./scheduler/index.ts";
@@ -35,7 +35,7 @@ export function parseImageGenerationRequest(
   const table = cfg.endpoints.openai.images;
   const ids = Object.keys(table);
   const publicId = body.model === undefined || body.model === null || body.model === "" ? ids[0] : String(body.model);
-  const entryId = publicId === undefined ? undefined : table[publicId];
+  const entryId = publicId !== undefined && Object.hasOwn(table, publicId) ? table[publicId] : undefined;
   if (!publicId || !entryId) {
     throw new RejectedError(
       404,
@@ -45,17 +45,18 @@ export function parseImageGenerationRequest(
     );
   }
 
-  const rawEntry = Object.hasOwn(cfg.enabled, entryId) ? cfg.enabled[entryId] : undefined;
-  if (!canServeImages(rawEntry)) {
+  const binding = resolveOperationBinding(cfg, "images", publicId);
+  if (!binding) {
+    const rawEntry = Object.hasOwn(cfg.enabled, entryId) ? cfg.enabled[entryId] : undefined;
     throw new RejectedError(
       501,
       `image model "${publicId}" targets adapter "${rawEntry?.adapter ?? "unknown"}"; /v1/images/generations currently supports sd-recipe targets only`,
     );
   }
-  const entry = rawEntry;
+  const { entry } = binding;
 
-  const why = unavailable.get(entry.id) ?? unavailable.get(`runtime:${entry.runtime}`);
-  if (why) throw new RejectedError(503, `image model "${publicId}" is unavailable: ${why}`);
+  const avail = entryAvailability(entry, unavailable);
+  if (!avail.available) throw new RejectedError(503, `image model "${publicId}" is unavailable: ${avail.reason}`);
 
   if (body.stream === true) throw new RejectedError(400, "stream is not supported on /v1/images/generations");
   if (body.partial_images !== undefined) throw new RejectedError(400, "partial_images is not supported on /v1/images/generations");
@@ -136,18 +137,18 @@ export class Images {
   }
 
   models(): Json[] {
-    return Object.entries(this.cfg.endpoints.openai.images).map(([publicId, entryId]) => {
-      const e = this.cfg.enabled[entryId];
-      const sd = e?.adapter === "sd-recipe" ? (e as EnabledSdRecipe) : undefined;
-      const why = this.unavailable.get(entryId) ?? (sd ? this.unavailable.get(`runtime:${sd.runtime}`) : undefined);
+    return listOperationBindings(this.cfg, "images").map(({ id: publicId, entry: sd }) => {
+      const { available, reason: why } = entryAvailability(sd, this.unavailable);
       return {
         id: publicId,
         object: "model",
         created: 0,
         owned_by: "model-service",
         capabilities: ["image_generation"],
-        ...(sd ? { max_pixels: sd.limits.maxPixels, modes: sd.modes, loras: loraView(sd, this.unavailable) } : {}),
-        available: !why,
+        max_pixels: sd.limits.maxPixels,
+        modes: sd.modes,
+        loras: loraView(sd, this.unavailable),
+        available,
         ...(why ? { reason: why } : {}),
       };
     });

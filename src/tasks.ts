@@ -2,7 +2,7 @@ import { randomInt, randomUUID } from "node:crypto";
 import { readdirSync, rmSync, statfsSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { SHA, sha256, type Blobs } from "./blobs.ts";
-import { LoraRequestError, validateLoraSelection } from "./config/loader.ts";
+import { entryAvailability, LoraRequestError, validateLoraSelection } from "./config/loader.ts";
 import type { Cls, EnabledCli, EnabledSdRecipe, LoraSelection, ResolvedConfig, SdRuntimeSpec } from "./config/types.ts";
 import { EngineHungError, type EngineManager } from "./engines/adapter.ts";
 import { CliInputError, validateCliInputs } from "./engines/cli.ts";
@@ -180,8 +180,8 @@ export class Tasks {
         const valid = Object.values(this.cfg.enabled).filter((e) => e.adapter === "sd-recipe").map((e) => e.id);
         throw new TaskError(400, `unknown sd recipe "${o.recipe}"; valid: ${valid.join(", ") || "none"}`);
       }
-      const why = this.unavailable.get(entry.id) ?? this.unavailable.get(`runtime:${entry.runtime}`);
-      if (why) throw new TaskError(503, `recipe "${entry.id}" is unavailable: ${why}`);
+      const avail = entryAvailability(entry, this.unavailable);
+      if (!avail.available) throw new TaskError(503, `recipe "${entry.id}" is unavailable: ${avail.reason}`);
       if (typeof o.prompt !== "string" || !o.prompt.trim()) throw new TaskError(400, "sd task requires non-empty prompt");
       if (typeof o.width !== "number" || !Number.isInteger(o.width) || o.width < 64) throw new TaskError(400, "width must be an integer >= 64");
       if (typeof o.height !== "number" || !Number.isInteger(o.height) || o.height < 64) throw new TaskError(400, "height must be an integer >= 64");
@@ -239,8 +239,8 @@ export class Tasks {
         const valid = Object.values(this.cfg.enabled).filter((e) => e.adapter === "cli").map((e) => e.id);
         throw new TaskError(400, `unknown cli recipe "${o.recipe}"; valid: ${valid.join(", ") || "none"}`);
       }
-      const why = this.unavailable.get(entry.id);
-      if (why) throw new TaskError(503, `cli recipe "${entry.id}" is unavailable: ${why}`);
+      const avail = entryAvailability(entry, this.unavailable);
+      if (!avail.available) throw new TaskError(503, `cli recipe "${entry.id}" is unavailable: ${avail.reason}`);
       const inputs = (o.inputs ?? {}) as Record<string, unknown>;
       if (typeof inputs !== "object" || Array.isArray(inputs)) throw new TaskError(400, "inputs must be an object");
       try {
@@ -514,8 +514,8 @@ export class Tasks {
       if (!rt || rt.adapter !== "sd") {
         throw new TaskError(400, `runtime "${entry.runtime}" is no longer enabled`);
       }
-      const why = this.unavailable.get(entry.id) ?? this.unavailable.get(`runtime:${entry.runtime}`);
-      if (why) throw new TaskError(503, `recipe "${entry.id}" is unavailable: ${why}`);
+      const avail = entryAvailability(entry, this.unavailable);
+      if (!avail.available) throw new TaskError(503, `recipe "${entry.id}" is unavailable: ${avail.reason}`);
       // Validate named adapters against the live catalogue + availability while keeping submit-frozen strengths.
       const lora = body.lora?.length ? validateLoraSelection(entry, body.lora, this.unavailable) : null;
       const sample = mergeSample(entry.sample, body.sample);
@@ -746,8 +746,8 @@ export class Tasks {
       if (!liveEntry || liveEntry.adapter !== "cli") {
         throw new TaskError(400, `cli recipe "${body.recipe}" was removed during reload`);
       }
-      const why = this.unavailable.get(liveEntry.id);
-      if (why) throw new TaskError(503, `cli recipe "${liveEntry.id}" is unavailable: ${why}`);
+      const avail = entryAvailability(liveEntry, this.unavailable);
+      if (!avail.available) throw new TaskError(503, `cli recipe "${liveEntry.id}" is unavailable: ${avail.reason}`);
       this.store.beginAttempt(id);
       attemptBegan = true;
       const res = await this.engines.runCli(liveEntry.id, body.inputs, r.ac.signal);

@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
@@ -15,6 +15,7 @@ import { Gateway } from "./gateway.ts";
 import { createHttpServer, guard, registryView } from "./http.ts";
 import { Images } from "./images.ts";
 import { noopLog } from "./log.ts";
+import { computeUnavailable, Reloader } from "./reload.ts";
 import { Scheduler } from "./scheduler/index.ts";
 import { Store } from "./store.ts";
 import { Tasks } from "./tasks.ts";
@@ -1974,6 +1975,739 @@ describe("Change A: dispatch matrix, backstops, and lease cleanup", () => {
         routerSrv.close();
         httpSrv.close();
         sdSrv.close();
+      }
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("Change B: operation discovery, per-operation routing, and reload", () => {
+  const makeWav = () => {
+    const pcm = Buffer.alloc(1600);
+    const hdr = Buffer.alloc(44);
+    hdr.write("RIFF", 0);
+    hdr.writeUInt32LE(36 + pcm.length, 4);
+    hdr.write("WAVEfmt ", 8);
+    hdr.writeUInt32LE(16, 16);
+    hdr.writeUInt16LE(1, 20);
+    hdr.writeUInt16LE(1, 22);
+    hdr.writeUInt32LE(16000, 24);
+    hdr.writeUInt32LE(32000, 28);
+    hdr.writeUInt16LE(2, 32);
+    hdr.writeUInt16LE(16, 34);
+    hdr.write("data", 36);
+    hdr.writeUInt32LE(pcm.length, 40);
+    return Buffer.concat([hdr, pcm]);
+  };
+
+  it("enforces per-operation identity, runtime-only pre-lease rejection, default order without fallback, and stable zero-side-effect discovery", async () => {
+    const tmp = mkdtempSync(join(tmpdir(), "ms-changeb-http-"));
+    try {
+      mkdirSync(join(tmp, "recipes/t"), { recursive: true });
+      mkdirSync(join(tmp, "data"), { recursive: true });
+      const hits: string[] = [];
+
+      const startFake = (handler: (url: string, body: string) => { status?: number; ct?: string; body: string | Buffer }) => {
+        const srv = createServer((req, res) => {
+          const chunks: Buffer[] = [];
+          req.on("data", (c) => chunks.push(c as Buffer));
+          req.on("end", () => {
+            const out = handler(req.url ?? "/", Buffer.concat(chunks).toString("utf8"));
+            res.writeHead(out.status ?? 200, { "Content-Type": out.ct ?? "application/json" });
+            res.end(out.body);
+          });
+        });
+        return new Promise<{ srv: ReturnType<typeof createServer>; url: string }>((resolve) =>
+          srv.listen(0, "127.0.0.1", () => resolve({ srv, url: `http://127.0.0.1:${(srv.address() as AddressInfo).port}` })),
+        );
+      };
+
+      const httpChat = await startFake((url) => {
+        hits.push(`chat-http:${url}`);
+        return {
+          body: JSON.stringify({
+            id: "hc1",
+            object: "chat.completion",
+            created: 1,
+            model: "work",
+            choices: [{ index: 0, message: { role: "assistant", content: "from-chat-http" }, finish_reason: "stop" }],
+          }),
+        };
+      });
+      const embedSolo = await startFake((url) => {
+        hits.push(`embed-solo:${url}`);
+        return { body: JSON.stringify({ object: "list", data: [{ object: "embedding", index: 0, embedding: [0.42] }] }) };
+      });
+      const routerStt = await startFake((url) => {
+        hits.push(`router-stt:${url}`);
+        if (url === "/models") return { body: JSON.stringify({ data: [{ id: "stt-child", status: { value: "loaded" } }] }) };
+        return { body: JSON.stringify({ text: "from-router-stt" }) };
+      });
+      const routerTts = await startFake((url) => {
+        hits.push(`router-tts:${url}`);
+        if (url === "/models") return { body: JSON.stringify({ data: [{ id: "tts-child", status: { value: "loaded" } }] }) };
+        return { ct: "audio/wav", body: makeWav() };
+      });
+      const routerChat = await startFake((url) => {
+        hits.push(`router-chat:${url}`);
+        if (url === "/models") return { body: JSON.stringify({ data: [{ id: "rev-child", status: { value: "loaded" } }] }) };
+        if (url === "/v1/embeddings") return { body: JSON.stringify({ object: "list", data: [{ embedding: [0.99] }] }) };
+        return {
+          ct: "text/event-stream",
+          body: `data: ${JSON.stringify({ id: "rc1", choices: [{ index: 0, delta: { role: "assistant", content: "from-router-chat" }, finish_reason: "stop" }] })}\n\ndata: [DONE]\n\n`,
+        };
+      });
+      const sdSrv = await startFake((url) => {
+        hits.push(`sd:${url}`);
+        return { body: JSON.stringify({ status: "ok" }) };
+      });
+
+      writeFileSync(
+        join(tmp, "recipes/t/http-chat.json"),
+        JSON.stringify({
+          adapter: "http",
+          binary: "fake-http",
+          description: "HTTP chat + stt",
+          tags: ["http"],
+          command: ["--port", "{port}"],
+          health: { path: "/health", expectStatus: 200 },
+          protocols: ["openai-chat", "openai-stt"],
+        }),
+      );
+      writeFileSync(
+        join(tmp, "recipes/t/llama-chat.json"),
+        JSON.stringify({
+          adapter: "llama",
+          name: "Solo Llama",
+          description: "Primary llama",
+          tags: ["solo"],
+          files: { model: "/tmp/solo.gguf" },
+          context: 65536,
+          input: ["text", "image"],
+          tools: true,
+          thinking: { budgetTokens: 1024, budgetMessage: "stop" },
+        }),
+      );
+      writeFileSync(
+        join(tmp, "recipes/t/llama-embed.json"),
+        JSON.stringify({
+          adapter: "llama",
+          name: "Solo Embed",
+          files: { model: "/tmp/emb.gguf" },
+          context: 4096,
+          embeddings: true,
+        }),
+      );
+      writeFileSync(
+        join(tmp, "recipes/t/router-child.json"),
+        JSON.stringify({
+          adapter: "llama",
+          name: "Router Child",
+          files: { model: "/tmp/child.gguf" },
+          context: 8192,
+        }),
+      );
+      writeFileSync(
+        join(tmp, "recipes/t/sd.json"),
+        JSON.stringify({
+          adapter: "sd-recipe",
+          sdRecipe: "demo",
+          files: { diffusion_model: "/tmp/sd.safetensors" },
+          sample: { steps: 4 },
+          limits: { maxPixels: 1_048_576, maxInputImages: 1 },
+          modes: ["generate"],
+          enhancer: { family: null, default: false },
+        }),
+      );
+
+      const cfg = parseHostConfig(
+        {
+          schemaVersion: 2,
+          dataRoot: "data",
+          modelsDir: "models",
+          recipeDirs: ["recipes"],
+          binaries: { llama: "/usr/bin/llama-server", sd: "/usr/bin/sd-server", "fake-http": "/usr/bin/fake-http" },
+          isolation: { mode: "direct" },
+          devices: {
+            gpu0: { kind: "gpu", uuid: "GPU-0", reserveMiB: 512 },
+            cpu: { kind: "cpu", reserveMiB: 2048 },
+          },
+          policy: { exclusivity: { mode: "shared" } },
+          runtimes: {
+            "sd-main": { adapter: "sd", binary: "sd", devices: ["gpu0"], backend: "cuda0" },
+            "router-stt": { adapter: "llama-router", binary: "llama", devices: ["cpu"] },
+            "router-tts": { adapter: "llama-router", binary: "llama", devices: ["cpu"] },
+            "router-chat": { adapter: "llama-router", binary: "llama", devices: ["cpu"] },
+          },
+          enable: {
+            "chat-http": { recipe: "t/http-chat", devices: ["gpu0"] },
+            "solo-llama": {
+              recipe: "t/llama-chat",
+              devices: ["gpu0"],
+              slots: { count: 2, window: "shared", sideReserve: 16384, routing: "tools-on-0", persist: "none" },
+            },
+            "embed-solo": { recipe: "t/llama-embed", devices: ["gpu0"], slots: { count: 1, persist: "none" } },
+            "stt-child": {
+              recipe: "t/router-child",
+              runtime: "router-stt",
+              residency: "pinned",
+              capabilities: { chat: false, stt: { maxSeconds: 120 } },
+            },
+            "tts-child": {
+              recipe: "t/router-child",
+              runtime: "router-tts",
+              residency: "pinned",
+              capabilities: { chat: false, tts: { voices: ["v1"], maxChars: 300, sampleRate: 24000, streaming: true } },
+            },
+            "rev-child": {
+              recipe: "t/router-child",
+              runtime: "router-chat",
+              residency: "pinned",
+              capabilities: { chat: true, embeddings: true },
+            },
+            "sd-a": { recipe: "t/sd", runtime: "sd-main" },
+            "sd-b": { recipe: "t/sd", runtime: "sd-main" },
+          },
+          endpoints: {
+            openai: {
+              chat: { work: "chat-http", solo: "solo-llama", review: "rev-child" },
+              embeddings: { work: "embed-solo", "rev-emb": "rev-child" },
+              stt: { voice: "stt-child", "fallback-stt": "chat-http" },
+              tts: { voice: "tts-child" },
+              images: { "img-first": "sd-a", "img-second": "sd-b" },
+            },
+            roles: { coding: "chat-http", judge: "rev-child" },
+          },
+        },
+        join(tmp, "host.json"),
+        { rootDir: tmp },
+      );
+
+      let engineStarts = 0;
+      const urlForKey: Record<string, string> = {
+        "http:chat-http": httpChat.url,
+        "llama:solo-llama": httpChat.url,
+        "llama:embed-solo": embedSolo.url,
+        "runtime:router-stt": routerStt.url,
+        "runtime:router-tts": routerTts.url,
+        "runtime:router-chat": routerChat.url,
+        "runtime:sd-main": sdSrv.url,
+      };
+      const fakeEngines: EngineManager = {
+        async start(key): Promise<Instance> {
+          engineStarts++;
+          const kind = key.startsWith("runtime:sd")
+            ? "sd"
+            : key.startsWith("runtime:")
+              ? "llama-router"
+              : key.startsWith("http:")
+                ? "http"
+                : "llama";
+          return {
+            key,
+            kind,
+            targetId: key.slice(key.indexOf(":") + 1),
+            devices: key.includes("router") ? ["cpu"] : ["gpu0"],
+            baseUrl: urlForKey[key]!,
+            headers: {},
+            proc: { name: key, pid: 5000 + engineStarts, startTime: "1", cmd: [key], startedAt: Date.now() },
+            exited: new Promise<string>(() => {}),
+            dirtySlots: new Set(),
+          };
+        },
+        async stop() {},
+        async saveState() {
+          return { tokens: 0, skipped: true };
+        },
+        async restoreState() {
+          return 0;
+        },
+        async unloadModel() {},
+        async warmPageCache() {},
+        async runCli() {
+          return { outputs: {}, durationMs: 1 };
+        },
+        async memory() {
+          return { usedMiB: 0, totalMiB: 24_000, freeMiB: 24_000, ownPids: [], foreignPids: [] };
+        },
+      };
+
+      const unavailable = new Map<string, string>();
+      const store = new Store(join(tmp, "data/state.sqlite"));
+      const blobs = new Blobs(join(tmp, "data/blobs"));
+      const sched = new Scheduler(cfg, fakeEngines, noopLog, unavailable);
+      const gateway = new Gateway(cfg, sched, noopLog, unavailable);
+      const audio = new Audio(cfg, sched, noopLog, unavailable);
+      const tasks = new Tasks(cfg, store, blobs, fakeEngines, sched, noopLog, unavailable);
+      const images = new Images(cfg, tasks, blobs, unavailable, noopLog);
+      const server = createHttpServer({
+        cfg,
+        scheduler: sched,
+        gateway,
+        audio,
+        images,
+        tasks,
+        blobs,
+        unavailable,
+        log: noopLog,
+        shutdown: () => {},
+        status: () => sched.status(),
+      });
+      await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+      const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+
+      try {
+        // 1. Repeated discovery with no residents: stable JSON, zero starts/leases/upstream requests.
+        const [api1, api2, reg1, reg2, mod1, mod2, oas1] = await Promise.all([
+          fetch(`${base}/api`).then((r) => r.json()),
+          fetch(`${base}/api`).then((r) => r.json()),
+          fetch(`${base}/api/registry`).then((r) => r.json()),
+          fetch(`${base}/api/registry`).then((r) => r.json()),
+          fetch(`${base}/v1/models`).then((r) => r.json()),
+          fetch(`${base}/v1/models`).then((r) => r.json()),
+          fetch(`${base}/openapi.json`).then((r) => r.json()),
+        ]);
+        assert.deepEqual(api1, api2);
+        assert.deepEqual(reg1, reg2);
+        assert.deepEqual(mod1, mod2);
+        assert.equal((reg1 as { schemaVersion: number }).schemaVersion, 2);
+        assert.equal((oas1 as { openapi: string }).openapi, "3.1.0");
+        assert.equal(engineStarts, 0, "discovery must not start engines");
+        assert.equal(hits.length, 0, "discovery must not make upstream requests");
+
+        // Verify /v1/models retains exact modelctl clients fields (order, context_length, input_modalities, thinking, description).
+        const chatModels = (mod1 as { data: Record<string, unknown>[] }).data.filter((m) =>
+          (m.capabilities as string[] | undefined)?.includes("chat"),
+        );
+        assert.deepEqual(
+          chatModels.map((m) => [m.id, m.context_length ?? null, m.input_modalities ?? null, m.thinking ? true : false]),
+          [
+            ["work", null, null, false],
+            ["solo", 49152, ["text", "image"], true],
+            ["review", 8192, ["text"], false],
+          ],
+        );
+
+        // 2. Same public ID "work" routes to distinct chat and embedding targets.
+        const chatWork = await fetch(`${base}/v1/chat/completions`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "X-Client-Id": "c1" },
+          body: JSON.stringify({ model: "work", messages: [{ role: "user", content: "hi" }] }),
+        });
+        assert.equal(chatWork.status, 200);
+        assert.equal(((await chatWork.json()) as { choices: [{ message: { content: string } }] }).choices[0].message.content, "from-chat-http");
+
+        const embWork = await fetch(`${base}/v1/embeddings`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "X-Client-Id": "c1" },
+          body: JSON.stringify({ model: "work", input: "hello" }),
+        });
+        assert.equal(embWork.status, 200);
+        assert.deepEqual(((await embWork.json()) as { data: [{ embedding: number[] }] }).data[0].embedding, [0.42]);
+
+        // Disable ONLY embeddings target "embed-solo": chat "work" stays 200, embeddings "work" returns 503 before leasing.
+        unavailable.set("embed-solo", "missing embed weights");
+        const hitsBefore = hits.length;
+        const embFail = await fetch(`${base}/v1/embeddings`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "X-Client-Id": "c1" },
+          body: JSON.stringify({ model: "work", input: "hello" }),
+        });
+        assert.equal(embFail.status, 503);
+        assert.equal(hits.length, hitsBefore);
+        const chatStillOk = await fetch(`${base}/v1/chat/completions`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "X-Client-Id": "c1" },
+          body: JSON.stringify({ model: "work", messages: [{ role: "user", content: "still ok" }] }),
+        });
+        assert.equal(chatStillOk.status, 200);
+        const modMerged = (await (await fetch(`${base}/v1/models`)).json()) as { data: { id: string; available: boolean; capabilities: string[] }[] };
+        const mergedWork = modMerged.data.find((m) => m.id === "work")!;
+        assert.deepEqual(mergedWork.capabilities, ["chat", "embeddings"]);
+        assert.equal(mergedWork.available, true, "legacy merged /v1/models chat row must keep chat availability");
+        unavailable.delete("embed-solo");
+
+        // 3. Same public ID "voice" for STT and TTS with ONLY runtime:router-stt unavailable.
+        unavailable.set("runtime:router-stt", "stt runtime binary missing");
+        const startsBeforeAudio = engineStarts;
+        const sttFail = await fetch(`${base}/v1/audio/transcriptions?model=voice`, {
+          method: "POST",
+          headers: { "Content-Type": "application/octet-stream", "X-Client-Id": "c1" },
+          body: makeWav(),
+        });
+        assert.equal(sttFail.status, 503);
+        assert.match(await sttFail.text(), /stt runtime binary missing/);
+        assert.equal(engineStarts, startsBeforeAudio, "runtime-unavailable STT must reject before leasing/starting");
+
+        // Default STT with omitted model picks first entry ("voice"), returning 503 with NO fallback to "fallback-stt".
+        const sttDefaultFail = await fetch(`${base}/v1/audio/transcriptions`, {
+          method: "POST",
+          headers: { "Content-Type": "application/octet-stream", "X-Client-Id": "c1" },
+          body: makeWav(),
+        });
+        assert.equal(sttDefaultFail.status, 503);
+        const sttDefaultBody = (await sttDefaultFail.json()) as { error: { message: string } };
+        assert.match(sttDefaultBody.error.message, /"voice" is unavailable/);
+
+        // Explicit second STT alias still works.
+        const sttSecondOk = await fetch(`${base}/v1/audio/transcriptions?model=fallback-stt`, {
+          method: "POST",
+          headers: { "Content-Type": "application/octet-stream", "X-Client-Id": "c1" },
+          body: makeWav(),
+        });
+        assert.equal(sttSecondOk.status, 200);
+
+        // TTS side of "voice" still dispatches cleanly!
+        const ttsOk = await fetch(`${base}/v1/audio/speech`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "X-Client-Id": "c1" },
+          body: JSON.stringify({ model: "voice", input: "hello" }),
+        });
+        assert.equal(ttsOk.status, 200);
+        const modAudio = (await (await fetch(`${base}/v1/models`)).json()) as { data: { id: string; available: boolean; reason?: string }[] };
+        assert.equal(modAudio.data.find((m) => m.id === "voice")!.available, false);
+        assert.equal(modAudio.data.find((m) => m.id === "voice")!.reason, "stt runtime binary missing");
+        unavailable.delete("runtime:router-stt");
+
+        // 4. Runtime-only unavailability blocks router chat, router embeddings, and SD images before leasing, while unrelated targets work.
+        unavailable.set("runtime:router-chat", "router-chat offline");
+        unavailable.set("sd-a", "first sd weights missing");
+        const startsBeforeRt = engineStarts;
+        assert.equal(
+          (
+            await fetch(`${base}/v1/chat/completions`, {
+              method: "POST",
+              headers: { "Content-Type": "application/json", "X-Client-Id": "c1" },
+              body: JSON.stringify({ model: "review", messages: [{ role: "user", content: "hi" }] }),
+            })
+          ).status,
+          503,
+        );
+        assert.equal(
+          (
+            await fetch(`${base}/v1/embeddings`, {
+              method: "POST",
+              headers: { "Content-Type": "application/json", "X-Client-Id": "c1" },
+              body: JSON.stringify({ model: "rev-emb", input: "hi" }),
+            })
+          ).status,
+          503,
+        );
+        // Omitted image model picks first binding ("img-first") and returns 503 with NO fallback to "img-second".
+        const imgDefaultFail = await fetch(`${base}/v1/images/generations`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "X-Client-Id": "c1" },
+          body: JSON.stringify({ prompt: "no fallback" }),
+        });
+        assert.equal(imgDefaultFail.status, 503);
+        const imgDefaultBody = (await imgDefaultFail.json()) as { error: { message: string } };
+        assert.match(imgDefaultBody.error.message, /"img-first" is unavailable/);
+        assert.equal(engineStarts, startsBeforeRt, "unavailable targets must fail before starting any engine");
+        assert.equal(
+          (
+            await fetch(`${base}/v1/chat/completions`, {
+              method: "POST",
+              headers: { "Content-Type": "application/json", "X-Client-Id": "c1" },
+              body: JSON.stringify({ model: "work", messages: [{ role: "user", content: "unrelated ok" }] }),
+            })
+          ).status,
+          200,
+        );
+      } finally {
+        server.close();
+        await tasks.shutdown();
+        await sched.shutdown();
+        store.close();
+        httpChat.srv.close();
+        embedSolo.srv.close();
+        routerStt.srv.close();
+        routerTts.srv.close();
+        routerChat.srv.close();
+        sdSrv.srv.close();
+      }
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("updates operations, legacy discovery, and routing atomically on successful reload and preserves prior state on rejected reload", async () => {
+    const tmp = mkdtempSync(join(tmpdir(), "ms-changeb-reload-"));
+    try {
+      mkdirSync(join(tmp, "recipes/t"), { recursive: true });
+      mkdirSync(join(tmp, "models"), { recursive: true });
+      mkdirSync(join(tmp, "data"), { recursive: true });
+      const fakeBin = makeScript(tmp, "fake-bin.js", "process.exit(0);");
+      const chatFile = join(tmp, "models/chat.bin");
+      const embFile = join(tmp, "models/emb.bin");
+      writeFileSync(chatFile, "chat-weights");
+      // embFile is intentionally absent initially so embed-entry starts unavailable.
+
+      writeFileSync(
+        join(tmp, "recipes/t/http-chat.json"),
+        JSON.stringify({
+          adapter: "http",
+          binary: "fake",
+          description: "Reloadable HTTP",
+          tags: ["v1"],
+          files: { weights: chatFile },
+          command: ["--port", "{port}"],
+          health: { path: "/health", expectStatus: 200 },
+          protocols: ["openai-chat", "openai-images"],
+        }),
+      );
+      writeFileSync(
+        join(tmp, "recipes/t/http-emb.json"),
+        JSON.stringify({
+          adapter: "http",
+          binary: "fake",
+          description: "Reloadable Embed",
+          tags: ["emb"],
+          files: { weights: embFile },
+          command: ["--port", "{port}"],
+          health: { path: "/health", expectStatus: 200 },
+          protocols: ["openai-embeddings"],
+        }),
+      );
+
+      const hostPath = join(tmp, "host.json");
+      const writeHost = (opts: { chatAlias: string; roles: Record<string, string>; invalidImage?: boolean }) => {
+        writeFileSync(
+          hostPath,
+          JSON.stringify({
+            schemaVersion: 2,
+            dataRoot: "data",
+            modelsDir: "models",
+            recipeDirs: ["recipes"],
+            binaries: { fake: fakeBin },
+            isolation: { mode: "direct" },
+            devices: { gpu0: { kind: "gpu", uuid: "GPU-0", reserveMiB: 512 } },
+            policy: { exclusivity: { mode: "shared" } },
+            enable: {
+              "chat-entry": { recipe: "t/http-chat", devices: ["gpu0"] },
+              "emb-entry": { recipe: "t/http-emb", devices: ["gpu0"] },
+            },
+            endpoints: {
+              openai: {
+                chat: { [opts.chatAlias]: "chat-entry" },
+                embeddings: { work: "emb-entry" },
+                ...(opts.invalidImage ? { images: { bad: "chat-entry" } } : {}),
+              },
+              roles: opts.roles,
+            },
+          }),
+        );
+      };
+
+      writeHost({ chatAlias: "work", roles: { coding: "chat-entry" } });
+      const load = async () => parseHostConfig(JSON.parse(readFileSync(hostPath, "utf8")), hostPath, { rootDir: tmp });
+      const initialCfg = await load();
+      const unavailable = computeUnavailable(initialCfg);
+
+      const upstreamSrv = createServer((req, res) => {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        if (req.url === "/v1/embeddings") {
+          return void res.end(JSON.stringify({ object: "list", data: [{ object: "embedding", index: 0, embedding: [1] }] }));
+        }
+        res.end(
+          JSON.stringify({
+            id: "c-rel",
+            object: "chat.completion",
+            created: 1,
+            model: "ok",
+            choices: [{ index: 0, message: { role: "assistant", content: "ok" }, finish_reason: "stop" }],
+          }),
+        );
+      });
+      await new Promise<void>((resolve) => upstreamSrv.listen(0, "127.0.0.1", resolve));
+      const upUrl = `http://127.0.0.1:${(upstreamSrv.address() as AddressInfo).port}`;
+
+      const fakeEngines: EngineManager = {
+        async start(key): Promise<Instance> {
+          return {
+            key,
+            kind: "http",
+            targetId: key.slice(key.indexOf(":") + 1),
+            devices: ["gpu0"],
+            baseUrl: upUrl,
+            headers: {},
+            proc: { name: key, pid: 6001, startTime: "1", cmd: [key], startedAt: Date.now() },
+            exited: new Promise<string>(() => {}),
+            dirtySlots: new Set(),
+          };
+        },
+        async stop() {},
+        async saveState() {
+          return { tokens: 0, skipped: true };
+        },
+        async restoreState() {
+          return 0;
+        },
+        async unloadModel() {},
+        async warmPageCache() {},
+        async runCli() {
+          return { outputs: {}, durationMs: 1 };
+        },
+        async memory() {
+          return { usedMiB: 0, totalMiB: 24_000, freeMiB: 24_000, ownPids: [], foreignPids: [] };
+        },
+      };
+
+      const store = new Store(join(tmp, "data/state.sqlite"));
+      const blobs = new Blobs(join(tmp, "data/blobs"));
+      const sched = new Scheduler(initialCfg, fakeEngines, noopLog, unavailable);
+      const gateway = new Gateway(initialCfg, sched, noopLog, unavailable);
+      const audio = new Audio(initialCfg, sched, noopLog, unavailable);
+      const tasks = new Tasks(initialCfg, store, blobs, fakeEngines, sched, noopLog, unavailable);
+      const images = new Images(initialCfg, tasks, blobs, unavailable, noopLog);
+
+      const deps = {
+        cfg: initialCfg,
+        scheduler: sched,
+        gateway,
+        audio,
+        images,
+        tasks,
+        blobs,
+        unavailable,
+        log: noopLog,
+        shutdown: () => {},
+        status: () => sched.status(),
+        reload: (trigger: string) => reloader.reload(trigger),
+      };
+      const reloader = new Reloader({
+        current: initialCfg,
+        load,
+        scheduler: sched,
+        components: [gateway, audio, tasks, images, { applyConfig: (next) => (deps.cfg = next) }],
+        unavailable,
+        log: noopLog,
+      });
+      const server = createHttpServer(deps);
+      await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+      const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+
+      try {
+        // Before reload: chat "work" available with role ["coding"]; embeddings "work" unavailable.
+        const regBefore = (await (await fetch(`${base}/api/registry`)).json()) as {
+          operations: {
+            chat: { id: string; roles: string[]; available: boolean; reasonCode?: string }[];
+            embeddings: { id: string; available: boolean; reasonCode?: string }[];
+          };
+        };
+        assert.deepEqual(regBefore.operations.chat.map((r) => [r.id, r.roles, r.available]), [["work", ["coding"], true]]);
+        assert.deepEqual(regBefore.operations.embeddings.map((r) => [r.id, r.available, r.reasonCode]), [
+          ["work", false, "entry_unavailable"],
+        ]);
+        assert.equal(
+          (
+            await fetch(`${base}/v1/embeddings`, {
+              method: "POST",
+              headers: { "Content-Type": "application/json", "X-Client-Id": "c1" },
+              body: JSON.stringify({ model: "work", input: "x" }),
+            })
+          ).status,
+          503,
+        );
+
+        // Install missing file, change alias & roles, and reload.
+        writeFileSync(embFile, "emb-weights");
+        writeHost({ chatAlias: "work-v2", roles: { coding: "chat-entry", judge: "chat-entry" } });
+        const reloadOk = await fetch(`${base}/admin/reload`, { method: "POST" });
+        assert.equal(reloadOk.status, 200, await reloadOk.clone().text());
+
+        const regAfter = (await (await fetch(`${base}/api/registry`)).json()) as {
+          operations: {
+            chat: { id: string; roles: string[]; available: boolean; reasonCode?: string }[];
+            embeddings: { id: string; available: boolean; reasonCode?: string }[];
+          };
+        };
+        assert.deepEqual(regAfter.operations.chat.map((r) => [r.id, r.roles, r.available]), [
+          ["work-v2", ["coding", "judge"], true],
+        ]);
+        assert.deepEqual(regAfter.operations.embeddings.map((r) => [r.id, r.available, "reasonCode" in r]), [
+          ["work", true, false],
+        ]);
+        const [apiAfter, modAfter, oasAfter] = await Promise.all([
+          fetch(`${base}/api`).then((r) => r.json()) as Promise<{
+            capabilities: { openai: { chat: { id: string; roles: string[]; available: boolean }[]; embeddings: { id: string; available: boolean }[] } };
+          }>,
+          fetch(`${base}/v1/models`).then((r) => r.json()) as Promise<{ data: { id: string; capabilities: string[]; available: boolean }[] }>,
+          fetch(`${base}/openapi.json`).then((r) => r.json()) as Promise<{
+            paths: Record<string, { post: { requestBody: { content: Record<string, { schema: { properties: { model: { pattern: string } } } }> } } }>;
+          }>,
+        ]);
+        assert.deepEqual(apiAfter.capabilities.openai.chat.map((r) => [r.id, r.roles, r.available]), [
+          ["work-v2", ["coding", "judge"], true],
+        ]);
+        assert.deepEqual(apiAfter.capabilities.openai.embeddings.map((r) => [r.id, r.available]), [["work", true]]);
+        assert.deepEqual(
+          modAfter.data.map((m) => [m.id, m.capabilities, m.available]),
+          [
+            ["work-v2", ["chat"], true],
+            ["work", ["embeddings"], true],
+          ],
+        );
+        assert.match(
+          "work-v2",
+          new RegExp(oasAfter.paths["/v1/chat/completions"]!.post.requestBody.content["application/json"]!.schema.properties.model.pattern),
+        );
+        // Live routing agrees with discovery: old chat alias 404, new chat alias 200, newly available embeddings 200.
+        assert.equal(
+          (
+            await fetch(`${base}/v1/chat/completions`, {
+              method: "POST",
+              headers: { "Content-Type": "application/json", "X-Client-Id": "c1" },
+              body: JSON.stringify({ model: "work", messages: [{ role: "user", content: "old" }] }),
+            })
+          ).status,
+          404,
+        );
+        assert.equal(
+          (
+            await fetch(`${base}/v1/chat/completions`, {
+              method: "POST",
+              headers: { "Content-Type": "application/json", "X-Client-Id": "c1" },
+              body: JSON.stringify({ model: "work-v2", messages: [{ role: "user", content: "new" }] }),
+            })
+          ).status,
+          200,
+        );
+        assert.equal(
+          (
+            await fetch(`${base}/v1/embeddings`, {
+              method: "POST",
+              headers: { "Content-Type": "application/json", "X-Client-Id": "c1" },
+              body: JSON.stringify({ model: "work", input: "now-available" }),
+            })
+          ).status,
+          200,
+        );
+
+        // Rejected reload leaves discovery and routing unchanged.
+        writeHost({ chatAlias: "broken", roles: {}, invalidImage: true });
+        const reloadBad = await fetch(`${base}/admin/reload`, { method: "POST" });
+        assert.equal(reloadBad.status, 400);
+        const regAfterBad = (await (await fetch(`${base}/api/registry`)).json()) as {
+          operations: { chat: { id: string; roles: string[]; available: boolean }[]; embeddings: { id: string; available: boolean }[] };
+        };
+        assert.deepEqual(regAfterBad.operations, regAfter.operations);
+        assert.equal(
+          (
+            await fetch(`${base}/v1/chat/completions`, {
+              method: "POST",
+              headers: { "Content-Type": "application/json", "X-Client-Id": "c1" },
+              body: JSON.stringify({ model: "work-v2", messages: [{ role: "user", content: "still-works" }] }),
+            })
+          ).status,
+          200,
+        );
+      } finally {
+        server.close();
+        await tasks.shutdown();
+        await sched.shutdown();
+        store.close();
+        upstreamSrv.close();
       }
     } finally {
       rmSync(tmp, { recursive: true, force: true });

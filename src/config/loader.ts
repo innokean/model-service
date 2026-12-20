@@ -19,6 +19,7 @@ import {
   sdModelId,
 } from "./paths.ts";
 import type {
+  AvailabilityReasonCode,
   CliInputDef,
   CliOutputDef,
   DeviceClaim,
@@ -31,6 +32,7 @@ import type {
   EnabledLlama,
   EnabledLlamaRouterModel,
   EnabledSdRecipe,
+  EntryAvailability,
   ExclusivityPolicy,
   EndpointsSpec,
   HttpProtocol,
@@ -40,6 +42,9 @@ import type {
   LoraSelection,
   LoraSpec,
   ModelRef,
+  OpenAiOperation,
+  OperationBinding,
+  OperationEntryMap,
   PolicySpec,
   ResolvedConfig,
   ResolvedFile,
@@ -2291,6 +2296,83 @@ export function canServeTts(
   return false;
 }
 
+/** Shared support predicate for one published OpenAI operation. */
+export function canServeOperation<Op extends OpenAiOperation>(
+  operation: Op,
+  e: EnabledEntry | undefined,
+): e is OperationEntryMap[Op] {
+  switch (operation) {
+    case "chat":
+      return canServeChat(e);
+    case "embeddings":
+      return canServeEmbeddings(e);
+    case "images":
+      return canServeImages(e);
+    case "stt":
+      return canServeStt(e);
+    case "tts":
+      return canServeTts(e);
+  }
+}
+
+/** Direct lookup of one published binding by `(operation, publicId)` using own properties only. */
+export function resolveOperationBinding<Op extends OpenAiOperation>(
+  cfg: ResolvedConfig,
+  operation: Op,
+  publicId: string,
+): OperationBinding<Op> | null {
+  const table = cfg.endpoints.openai[operation];
+  if (!Object.hasOwn(table, publicId)) return null;
+  const target = table[publicId]!;
+  const entry = Object.hasOwn(cfg.enabled, target) ? cfg.enabled[target] : undefined;
+  if (!canServeOperation(operation, entry)) return null;
+  return { operation, id: publicId, target, entry };
+}
+
+/** Ordered enumeration of published bindings for one OpenAI operation. */
+export function listOperationBindings<Op extends OpenAiOperation>(
+  cfg: ResolvedConfig,
+  operation: Op,
+): OperationBinding<Op>[] {
+  const out: OperationBinding<Op>[] = [];
+  for (const [id, target] of Object.entries(cfg.endpoints.openai[operation])) {
+    const entry = Object.hasOwn(cfg.enabled, target) ? cfg.enabled[target] : undefined;
+    if (canServeOperation(operation, entry)) {
+      out.push({ operation, id, target, entry });
+    }
+  }
+  return out;
+}
+
+/**
+ * Shared entry-first, runtime-second availability lookup.
+ * Returns the first matching diagnostic string and its stable machine reason code.
+ */
+export function entryAvailability(
+  entry: EnabledEntry,
+  unavailable: ReadonlyMap<string, string>,
+): EntryAvailability {
+  const entryWhy = unavailable.get(entry.id);
+  if (entryWhy) {
+    return {
+      available: false,
+      reason: entryWhy,
+      reasonCode: "entry_unavailable" satisfies AvailabilityReasonCode,
+    };
+  }
+  if ("runtime" in entry) {
+    const runtimeWhy = unavailable.get(`runtime:${entry.runtime}`);
+    if (runtimeWhy) {
+      return {
+        available: false,
+        reason: runtimeWhy,
+        reasonCode: "runtime_unavailable" satisfies AvailabilityReasonCode,
+      };
+    }
+  }
+  return { available: true };
+}
+
 export type UpstreamTargetResolution =
   | { ok: true; engineKey: string; unavailableKey: string }
   | {
@@ -2818,7 +2900,7 @@ export function loraKey(entryId: string, loraId: string): string {
 /** Adapter list for discovery surfaces (`/api`, `/api/registry`, `/v1/models`). */
 export function loraView(
   entry: EnabledLlama | EnabledLlamaRouterModel | EnabledSdRecipe,
-  unavailable: Map<string, string>,
+  unavailable: ReadonlyMap<string, string>,
 ): {
   id: string;
   strength: number;

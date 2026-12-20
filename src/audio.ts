@@ -1,5 +1,5 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
-import { isBudgetedRuntime, routerLane } from "./config/loader.ts";
+import { entryAvailability, isBudgetedRuntime, resolveOperationBinding, routerLane } from "./config/loader.ts";
 import type { EnabledHttp, EnabledLlamaRouterModel, ResolvedConfig } from "./config/types.ts";
 import { clientForRouter } from "./engines/llama-router.ts";
 import { openAiError } from "./gateway.ts";
@@ -70,13 +70,13 @@ export class Audio {
   models(): Json[] {
     const ids = new Set([...Object.keys(this.cfg.endpoints.openai.stt), ...Object.keys(this.cfg.endpoints.openai.tts)]);
     return [...ids].map((publicId) => {
-      const sttId = this.cfg.endpoints.openai.stt[publicId];
-      const ttsId = this.cfg.endpoints.openai.tts[publicId];
-      const sttEntry = sttId ? (this.cfg.enabled[sttId] as EnabledLlamaRouterModel | EnabledHttp) : undefined;
-      const ttsEntry = ttsId ? (this.cfg.enabled[ttsId] as EnabledLlamaRouterModel | EnabledHttp) : undefined;
+      const sttEntry = resolveOperationBinding(this.cfg, "stt", publicId)?.entry;
+      const ttsEntry = resolveOperationBinding(this.cfg, "tts", publicId)?.entry;
       const sttCap = sttEntry?.adapter === "llama-router-model" ? sttEntry.capabilities.stt : undefined;
       const ttsCap = ttsEntry?.adapter === "llama-router-model" ? ttsEntry.capabilities.tts : undefined;
-      const why = (sttId && this.unavailable.get(sttId)) || (ttsId && this.unavailable.get(ttsId)) || undefined;
+      const sttWhy = sttEntry ? entryAvailability(sttEntry, this.unavailable).reason : undefined;
+      const ttsWhy = ttsEntry ? entryAvailability(ttsEntry, this.unavailable).reason : undefined;
+      const why = sttWhy ?? ttsWhy;
       return {
         id: publicId,
         object: "model",
@@ -99,16 +99,16 @@ export class Audio {
     });
   }
 
-  private pick(table: Record<string, string>, model: unknown, what: string): { publicId: string; entry: EnabledLlamaRouterModel | EnabledHttp } {
-    const ids = Object.keys(table);
+  private pick(operation: "stt" | "tts", model: unknown, what: string): { publicId: string; entry: EnabledLlamaRouterModel | EnabledHttp } {
+    const ids = Object.keys(this.cfg.endpoints.openai[operation]);
     const publicId = model === undefined || model === null || model === "" ? ids[0] : String(model);
-    const entryId = publicId === undefined ? undefined : table[publicId];
-    if (!publicId || !entryId) {
+    const binding = publicId ? resolveOperationBinding(this.cfg, operation, publicId) : null;
+    if (!publicId || !binding) {
       throw new RejectedError(404, ids.length ? `${what} model "${String(model)}" not found; available: ${ids.join(", ")}` : `no ${what} model is configured`);
     }
-    const why = this.unavailable.get(entryId);
-    if (why) throw new RejectedError(503, `${what} model "${publicId}" is unavailable: ${why}`);
-    return { publicId, entry: this.cfg.enabled[entryId] as EnabledLlamaRouterModel | EnabledHttp };
+    const avail = entryAvailability(binding.entry, this.unavailable);
+    if (!avail.available) throw new RejectedError(503, `${what} model "${publicId}" is unavailable: ${avail.reason}`);
+    return { publicId: binding.id, entry: binding.entry };
   }
 
   private leaseSpec(entry: EnabledLlamaRouterModel | EnabledHttp, label: string, client: string) {
@@ -149,7 +149,7 @@ export class Audio {
       audio = raw;
       params = Object.fromEntries(["model", "language", "prompt", "response_format"].map((k) => [k, url.searchParams.get(k) ?? undefined]));
     }
-    const { publicId, entry } = this.pick(this.cfg.endpoints.openai.stt, params.model, "transcription");
+    const { publicId, entry } = this.pick("stt", params.model, "transcription");
     const maxSeconds = entry.adapter === "llama-router-model" ? (entry.capabilities.stt?.maxSeconds ?? 600) : 600;
     const format = params.response_format ?? "json";
     if (!["json", "text", "verbose_json"].includes(format)) throw new RejectedError(400, `response_format "${format}": json, text or verbose_json`);
@@ -206,7 +206,7 @@ export class Audio {
   }
 
   async speech(_req: IncomingMessage, res: ServerResponse, body: Json, client: string): Promise<void> {
-    const { publicId, entry } = this.pick(this.cfg.endpoints.openai.tts, body.model, "speech");
+    const { publicId, entry } = this.pick("tts", body.model, "speech");
     const cap = entry.adapter === "llama-router-model" ? entry.capabilities.tts! : { voices: [], maxChars: 600, sampleRate: 24000, streaming: true, request: {} };
     const input = typeof body.input === "string" ? body.input.trim() : "";
     if (!input) throw new RejectedError(400, '"input" must be a non-empty string');

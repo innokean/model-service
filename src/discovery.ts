@@ -1,39 +1,205 @@
-import { loraView, MAX_LORAS_PER_REQUEST } from "./config/loader.ts";
-import type { EnabledCli, EnabledHttp, EnabledSdRecipe, ResolvedConfig } from "./config/types.ts";
+import {
+  advertisedContext,
+  entryAvailability,
+  listOperationBindings,
+  loraView,
+  MAX_LORAS_PER_REQUEST,
+} from "./config/loader.ts";
+import type {
+  AvailabilityReasonCode,
+  EnabledCli,
+  EnabledEntry,
+  EnabledHttp,
+  EnabledLlama,
+  EnabledLlamaRouterModel,
+  EnabledSdRecipe,
+  OpenAiOperation,
+  ResolvedConfig,
+} from "./config/types.ts";
 
 /**
  * Runtime self-description endpoints:
  * - GET / and GET /api: compact agent/human discovery index with live routes, headers, and capabilities.
+ * - GET /api/registry -> operations: engine-independent operation discovery view shared with routing.
  * - GET /openapi.json: OpenAPI 3.1.0 specification reflecting the active config's models, recipes, and upstreams.
  */
 
-export function apiIndex(cfg: ResolvedConfig, unavailable: Map<string, string>) {
-  const why = (...keys: string[]) => keys.map((k) => unavailable.get(k)).find(Boolean) ?? null;
+export interface OperationLoraView {
+  id: string;
+  strength: number;
+  range: [number, number];
+  description?: string;
+  available: boolean;
+  reasonCode?: "adapter_unavailable";
+}
+
+export interface OperationRowBase {
+  id: string;
+  target: string;
+  description?: string;
+  tags: string[];
+  available: boolean;
+  reasonCode?: AvailabilityReasonCode;
+}
+
+export interface ChatOperationView extends OperationRowBase {
+  roles: string[];
+  context?: number;
+  input?: ("text" | "image")[];
+  tools?: boolean;
+  thinking?: { defaultBudgetTokens: number };
+  loras?: OperationLoraView[];
+}
+
+export interface EmbeddingsOperationView extends OperationRowBase {}
+
+export interface ImageOperationView extends OperationRowBase {
+  modes: ("generate" | "edit")[];
+  maxPixels: number;
+  maxInputImages: number;
+  loras: OperationLoraView[];
+}
+
+export interface SttOperationView extends OperationRowBase {
+  maxSeconds?: number;
+}
+
+export interface TtsOperationView extends OperationRowBase {
+  voices?: string[];
+  defaultVoice?: string | null;
+  maxChars?: number;
+  sampleRate?: number;
+  streaming?: boolean;
+}
+
+export interface OperationsView {
+  chat: ChatOperationView[];
+  embeddings: EmbeddingsOperationView[];
+  images: ImageOperationView[];
+  stt: SttOperationView[];
+  tts: TtsOperationView[];
+}
+
+function rolesByTarget(cfg: ResolvedConfig): Map<string, string[]> {
+  const map = new Map<string, string[]>();
+  for (const [role, target] of Object.entries(cfg.endpoints.roles)) {
+    const list = map.get(target);
+    if (list) list.push(role);
+    else map.set(target, [role]);
+  }
+  return map;
+}
+
+function operationLoraView(
+  entry: EnabledLlama | EnabledLlamaRouterModel | EnabledSdRecipe,
+  unavailable: ReadonlyMap<string, string>,
+): OperationLoraView[] {
+  return loraView(entry, unavailable).map(({ reason: _reason, ...rest }) => ({
+    ...rest,
+    ...(rest.available ? {} : { reasonCode: "adapter_unavailable" as const }),
+  }));
+}
+
+function baseOperationRow(
+  id: string,
+  target: string,
+  entry: EnabledEntry,
+  unavailable: ReadonlyMap<string, string>,
+): OperationRowBase {
+  const { available, reasonCode } = entryAvailability(entry, unavailable);
+  return {
+    id,
+    target,
+    ...(entry.description ? { description: entry.description } : {}),
+    tags: [...entry.tags],
+    available,
+    ...(reasonCode ? { reasonCode } : {}),
+  };
+}
+
+export function operationsView(
+  cfg: ResolvedConfig,
+  unavailable: ReadonlyMap<string, string>,
+): OperationsView {
+  const roles = rolesByTarget(cfg);
+  return {
+    chat: listOperationBindings(cfg, "chat").map(({ id, target, entry }) => {
+      const base = baseOperationRow(id, target, entry, unavailable);
+      const rowRoles = [...(roles.get(target) ?? [])];
+      if (entry.adapter === "llama") {
+        return {
+          ...base,
+          roles: rowRoles,
+          context: advertisedContext(entry),
+          input: [...entry.input],
+          tools: entry.tools,
+          ...(entry.thinking ? { thinking: { defaultBudgetTokens: entry.thinking.budgetTokens } } : {}),
+          loras: operationLoraView(entry, unavailable),
+        };
+      }
+      if (entry.adapter === "llama-router-model") {
+        return {
+          ...base,
+          roles: rowRoles,
+          context: entry.ctxSize,
+          input: entry.mmproj ? ["text", "image"] : ["text"],
+          loras: operationLoraView(entry, unavailable),
+        };
+      }
+      return { ...base, roles: rowRoles };
+    }),
+    embeddings: listOperationBindings(cfg, "embeddings").map(({ id, target, entry }) =>
+      baseOperationRow(id, target, entry, unavailable),
+    ),
+    images: listOperationBindings(cfg, "images").map(({ id, target, entry }) => ({
+      ...baseOperationRow(id, target, entry, unavailable),
+      modes: [...entry.modes],
+      maxPixels: entry.limits.maxPixels,
+      maxInputImages: entry.limits.maxInputImages,
+      loras: operationLoraView(entry, unavailable),
+    })),
+    stt: listOperationBindings(cfg, "stt").map(({ id, target, entry }) => ({
+      ...baseOperationRow(id, target, entry, unavailable),
+      ...(entry.adapter === "llama-router-model" && entry.capabilities.stt
+        ? { maxSeconds: entry.capabilities.stt.maxSeconds }
+        : {}),
+    })),
+    tts: listOperationBindings(cfg, "tts").map(({ id, target, entry }) => {
+      const base = baseOperationRow(id, target, entry, unavailable);
+      if (entry.adapter === "llama-router-model" && entry.capabilities.tts) {
+        const cap = entry.capabilities.tts;
+        return {
+          ...base,
+          voices: [...cap.voices],
+          defaultVoice: cap.defaultVoice ?? cap.voices[0] ?? null,
+          maxChars: cap.maxChars,
+          sampleRate: cap.sampleRate,
+          streaming: cap.streaming,
+        };
+      }
+      return base;
+    }),
+  };
+}
+
+export function apiIndex(cfg: ResolvedConfig, unavailable: ReadonlyMap<string, string>) {
   const enabled = Object.values(cfg.enabled);
   const sdRecipes = enabled.filter((e): e is EnabledSdRecipe => e.adapter === "sd-recipe");
   const cliRecipes = enabled.filter((e): e is EnabledCli => e.adapter === "cli");
   const httpEntries = enabled.filter((e): e is EnabledHttp => e.adapter === "http");
+  const roles = rolesByTarget(cfg);
 
-  const rolesByTarget = new Map<string, string[]>();
-  for (const [role, target] of Object.entries(cfg.endpoints.roles)) {
-    const list = rolesByTarget.get(target);
-    if (list) list.push(role);
-    else rolesByTarget.set(target, [role]);
-  }
-
-  const bindStatus = (table: Record<string, string>, includeRoles = false) =>
-    Object.entries(table).map(([id, target]) => {
-      const e = cfg.enabled[target];
-      const runtimeKey = e && "runtime" in e ? `runtime:${e.runtime}` : undefined;
-      const reason = runtimeKey ? why(target, runtimeKey) : why(target);
+  const bindStatus = (op: OpenAiOperation, includeRoles = false) =>
+    listOperationBindings(cfg, op).map(({ id, target, entry }) => {
+      const { available, reason } = entryAvailability(entry, unavailable);
       return {
         id,
         target,
-        ...(includeRoles ? { roles: rolesByTarget.get(target) ?? [] } : {}),
-        ...(e?.description ? { description: e.description } : {}),
-        tags: e?.tags ?? [],
-        ...(e && "loras" in e ? { loras: loraView(e, unavailable) } : {}),
-        available: !reason,
+        ...(includeRoles ? { roles: [...(roles.get(target) ?? [])] } : {}),
+        ...(entry.description ? { description: entry.description } : {}),
+        tags: entry.tags,
+        ...("loras" in entry ? { loras: loraView(entry, unavailable) } : {}),
+        available,
         ...(reason ? { reason } : {}),
       };
     });
@@ -57,11 +223,11 @@ export function apiIndex(cfg: ResolvedConfig, unavailable: Map<string, string>) 
     },
     capabilities: {
       openai: {
-        chat: bindStatus(cfg.endpoints.openai.chat, true),
-        embeddings: bindStatus(cfg.endpoints.openai.embeddings),
-        images: bindStatus(cfg.endpoints.openai.images),
-        stt: bindStatus(cfg.endpoints.openai.stt),
-        tts: bindStatus(cfg.endpoints.openai.tts),
+        chat: bindStatus("chat", true),
+        embeddings: bindStatus("embeddings"),
+        images: bindStatus("images"),
+        stt: bindStatus("stt"),
+        tts: bindStatus("tts"),
       },
       sdRecipes: sdRecipes.map((r) => ({
         id: r.id,
@@ -69,18 +235,18 @@ export function apiIndex(cfg: ResolvedConfig, unavailable: Map<string, string>) 
         maxPixels: r.limits.maxPixels,
         maxInputImages: r.limits.maxInputImages,
         loras: loraView(r, unavailable),
-        available: !why(r.id, `runtime:${r.runtime}`),
+        available: entryAvailability(r, unavailable).available,
       })),
       cliRecipes: cliRecipes.map((c) => ({
         id: c.id,
         inputs: c.inputs,
         outputs: c.outputs,
-        available: !why(c.id),
+        available: entryAvailability(c, unavailable).available,
       })),
       httpEngines: httpEntries.map((h) => ({
         id: h.id,
         protocols: h.protocols,
-        available: !why(h.id),
+        available: entryAvailability(h, unavailable).available,
       })),
       upstream: Object.entries(cfg.endpoints.upstream).map(([name, target]) => ({
         name,

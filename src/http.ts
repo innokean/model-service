@@ -2,9 +2,9 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import { hostname, networkInterfaces } from "node:os";
 import type { Audio } from "./audio.ts";
 import { BlobError, SHA, type Blobs } from "./blobs.ts";
-import { advertisedContext, loraView } from "./config/loader.ts";
+import { advertisedContext, entryAvailability, listOperationBindings, loraView } from "./config/loader.ts";
 import type { EnabledCli, EnabledHttp, EnabledLlama, EnabledLlamaRouterModel, EnabledSdRecipe, ResolvedConfig } from "./config/types.ts";
-import { apiIndex, openApiSpec } from "./discovery.ts";
+import { apiIndex, openApiSpec, operationsView } from "./discovery.ts";
 import { openAiError, type Gateway } from "./gateway.ts";
 import { readBody } from "./http-util.ts";
 import type { Images } from "./images.ts";
@@ -360,8 +360,9 @@ async function blobRoute(d: HttpDeps, req: IncomingMessage, res: ServerResponse,
   res.end(JSON.stringify({ sha, bytes }));
 }
 
-export function registryView(cfg: ResolvedConfig, unavailable: Map<string, string>) {
-  const why = (...keys: string[]) => keys.map((k) => unavailable.get(k)).find(Boolean) ?? null;
+export function registryView(cfg: ResolvedConfig, unavailable: ReadonlyMap<string, string>) {
+  const entryReason = (e: EnabledLlama | EnabledLlamaRouterModel | EnabledSdRecipe | EnabledCli | EnabledHttp) =>
+    entryAvailability(e, unavailable).reason ?? null;
   const enabled = Object.values(cfg.enabled);
   const sdRecipes = enabled.filter((e): e is EnabledSdRecipe => e.adapter === "sd-recipe");
   const llamas = enabled.filter((e): e is EnabledLlama => e.adapter === "llama");
@@ -384,7 +385,7 @@ export function registryView(cfg: ResolvedConfig, unavailable: Map<string, strin
       devices: rt.devices,
       deviceClaims: rt.deviceClaims,
       ...(rt.adapter === "llama-router" ? { swapIdleUnloadMs: rt.swapIdleUnloadMs } : {}),
-      unavailable: why(`runtime:${rt.id}`),
+      unavailable: unavailable.get(`runtime:${rt.id}`) ?? null,
     })),
     profiles: llamas.map((e) => ({
       id: e.id,
@@ -395,7 +396,7 @@ export function registryView(cfg: ResolvedConfig, unavailable: Map<string, strin
       slots: e.slots.count,
       persist: e.slots.persist !== "none",
       loras: loraView(e, unavailable),
-      unavailable: why(e.id),
+      unavailable: entryReason(e),
     })),
     /** Models hosted inside llama-router runtimes (e.g. enhancers on an aux GPU); additive next to `profiles`. */
     routerModels: routerModels.map((m) => ({
@@ -408,7 +409,7 @@ export function registryView(cfg: ResolvedConfig, unavailable: Map<string, strin
       embeddings: m.capabilities.embeddings === true,
       context: m.ctxSize,
       loras: loraView(m, unavailable),
-      unavailable: why(m.id, `runtime:${m.runtime}`),
+      unavailable: entryReason(m),
     })),
     recipes: sdRecipes.map((r) => ({
       id: r.id,
@@ -421,7 +422,7 @@ export function registryView(cfg: ResolvedConfig, unavailable: Map<string, strin
       maxInputImages: r.limits.maxInputImages,
       sample: r.sample,
       loras: loraView(r, unavailable),
-      unavailable: why(r.id, `runtime:${r.runtime}`),
+      unavailable: entryReason(r),
     })),
     cli: cliEntries.map((c) => ({
       id: c.id,
@@ -429,24 +430,22 @@ export function registryView(cfg: ResolvedConfig, unavailable: Map<string, strin
       deviceClaims: c.deviceClaims,
       inputs: c.inputs,
       outputs: c.outputs,
-      unavailable: why(c.id),
+      unavailable: entryReason(c),
     })),
     http: httpEntries.map((h) => ({
       id: h.id,
       devices: h.devices,
       deviceClaims: h.deviceClaims,
       protocols: h.protocols,
-      unavailable: why(h.id),
+      unavailable: entryReason(h),
     })),
     audio: {
-      stt: Object.entries(cfg.endpoints.openai.stt).map(([id, entryId]) => {
-        const e = cfg.enabled[entryId] as EnabledLlamaRouterModel | EnabledHttp;
-        const maxSeconds = e.adapter === "llama-router-model" ? (e.capabilities.stt?.maxSeconds ?? 600) : 600;
-        return { id, maxSeconds, unavailable: why(entryId) };
+      stt: listOperationBindings(cfg, "stt").map(({ id, entry }) => {
+        const maxSeconds = entry.adapter === "llama-router-model" ? (entry.capabilities.stt?.maxSeconds ?? 600) : 600;
+        return { id, maxSeconds, unavailable: entryReason(entry) };
       }),
-      tts: Object.entries(cfg.endpoints.openai.tts).map(([id, entryId]) => {
-        const e = cfg.enabled[entryId] as EnabledLlamaRouterModel | EnabledHttp;
-        const cap = e.adapter === "llama-router-model" ? e.capabilities.tts! : { voices: [], maxChars: 600, sampleRate: 24000, streaming: true };
+      tts: listOperationBindings(cfg, "tts").map(({ id, entry }) => {
+        const cap = entry.adapter === "llama-router-model" ? entry.capabilities.tts! : { voices: [], maxChars: 600, sampleRate: 24000, streaming: true };
         return {
           id,
           voices: cap.voices,
@@ -454,10 +453,11 @@ export function registryView(cfg: ResolvedConfig, unavailable: Map<string, strin
           maxChars: cap.maxChars,
           sampleRate: cap.sampleRate,
           streaming: cap.streaming,
-          unavailable: why(entryId),
+          unavailable: entryReason(entry),
         };
       }),
     },
+    operations: operationsView(cfg, unavailable),
     endpoints: cfg.endpoints,
     limits: cfg.policy.limits,
     exclusivity: { mode: cfg.policy.exclusivity.mode, idleReleaseMs: cfg.policy.exclusivity.idleReleaseMs },

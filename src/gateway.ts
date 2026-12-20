@@ -2,10 +2,13 @@ import { createHash } from "node:crypto";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import {
   advertisedContext,
+  entryAvailability,
   isBudgetedRuntime,
+  listOperationBindings,
   loraIndex,
   LoraRequestError,
   loraView,
+  resolveOperationBinding,
   routerLane,
   validateLoraSelection,
 } from "./config/loader.ts";
@@ -197,10 +200,9 @@ export class Gateway {
 
   models(): Json {
     const data: Json[] = [];
-    for (const [publicId, entryId] of Object.entries(this.cfg.endpoints.openai.chat)) {
-      const e = this.cfg.enabled[entryId]!;
-      const why = this.unavailable.get(e.id);
-      const capabilities = ["chat", ...(this.cfg.endpoints.openai.embeddings[publicId] ? ["embeddings"] : [])];
+    for (const { id: publicId, entry: e } of listOperationBindings(this.cfg, "chat")) {
+      const { available, reason: why } = entryAvailability(e, this.unavailable);
+      const capabilities = ["chat", ...(resolveOperationBinding(this.cfg, "embeddings", publicId) ? ["embeddings"] : [])];
       const meta = { ...(e.description ? { description: e.description } : {}), tags: e.tags };
       if (e.adapter === "llama") {
         data.push({
@@ -216,7 +218,7 @@ export class Gateway {
           tools: e.tools,
           thinking: e.thinking ? { switch: "chat_template_kwargs.enable_thinking", defaultBudgetTokens: e.thinking.budgetTokens } : null,
           loras: loraView(e, this.unavailable),
-          available: !why,
+          available,
           ...(why ? { reason: why } : {}),
         });
       } else if (e.adapter === "llama-router-model") {
@@ -233,7 +235,7 @@ export class Gateway {
           tools: false,
           thinking: null,
           loras: loraView(e, this.unavailable),
-          available: !why,
+          available,
           ...(why ? { reason: why } : {}),
         });
       } else {
@@ -245,15 +247,14 @@ export class Gateway {
           capabilities,
           ...meta,
           name: publicId,
-          available: !why,
+          available,
           ...(why ? { reason: why } : {}),
         });
       }
     }
-    for (const [publicId, entryId] of Object.entries(this.cfg.endpoints.openai.embeddings)) {
-      if (this.cfg.endpoints.openai.chat[publicId]) continue;
-      const e = this.cfg.enabled[entryId]!;
-      const why = this.unavailable.get(entryId);
+    for (const { id: publicId, entry: e } of listOperationBindings(this.cfg, "embeddings")) {
+      if (resolveOperationBinding(this.cfg, "chat", publicId)) continue;
+      const { available, reason: why } = entryAvailability(e, this.unavailable);
       data.push({
         id: publicId,
         object: "model",
@@ -262,7 +263,7 @@ export class Gateway {
         capabilities: ["embeddings"],
         ...(e.description ? { description: e.description } : {}),
         tags: e.tags,
-        available: !why,
+        available,
         ...(why ? { reason: why } : {}),
       });
     }
@@ -299,14 +300,15 @@ export class Gateway {
     };
     const known = new Set(Object.keys(this.cfg.endpoints.openai.chat));
     const { model: publicId, cls } = parsePriorityAndModel(req.headers, body, known);
-    const entryId = this.cfg.endpoints.openai.chat[publicId];
-    if (!entryId) {
+    const binding = resolveOperationBinding(this.cfg, "chat", publicId);
+    if (!binding) {
       const ids = [...known];
       return send(404, openAiError(404, `model "${String(body.model)}" not found; available: ${ids.join(", ")}`, { available: ids }));
     }
-    const entry = this.cfg.enabled[entryId] as EnabledLlama | EnabledLlamaRouterModel | EnabledHttp;
-    if (this.unavailable.has(entry.id)) {
-      return send(503, openAiError(503, `model "${publicId}" is unavailable: ${this.unavailable.get(entry.id)}`));
+    const { entry } = binding;
+    const avail = entryAvailability(entry, this.unavailable);
+    if (!avail.available) {
+      return send(503, openAiError(503, `model "${publicId}" is unavailable: ${avail.reason}`));
     }
 
     // Validate adapters upfront for immediate 400s, but keep named selections until grant so an
@@ -388,10 +390,8 @@ export class Gateway {
 
           // Re-resolve the binding against the live config generation after grant so an online
           // reload while queued cannot send stale adapter indices, defaults, or removed bindings.
-          const liveEntryId = this.cfg.endpoints.openai.chat[publicId];
-          const liveEntry = liveEntryId
-            ? (this.cfg.enabled[liveEntryId] as EnabledLlama | EnabledLlamaRouterModel | EnabledHttp | undefined)
-            : undefined;
+          const liveBinding = resolveOperationBinding(this.cfg, "chat", publicId);
+          const liveEntry = liveBinding?.entry;
           const liveKey =
             liveEntry?.adapter === "llama"
               ? `llama:${liveEntry.id}`
@@ -405,7 +405,7 @@ export class Gateway {
             liveEntry.adapter !== entry.adapter ||
             liveKey !== engineKey ||
             (liveEntry.adapter === "llama-router-model" && liveEntry.id !== entry.id) ||
-            this.unavailable.has(liveEntry.id)
+            !entryAvailability(liveEntry, this.unavailable).available
           ) {
             ctx.release();
             return fail(
@@ -588,13 +588,14 @@ export class Gateway {
   async embeddings(req: IncomingMessage, res: ServerResponse, body: Json, client: string): Promise<void> {
     const known = new Set(Object.keys(this.cfg.endpoints.openai.embeddings));
     const { model: publicId, cls } = parsePriorityAndModel(req.headers, body, known);
-    const entryId = this.cfg.endpoints.openai.embeddings[publicId];
-    if (!entryId) {
+    const binding = resolveOperationBinding(this.cfg, "embeddings", publicId);
+    if (!binding) {
       throw new RejectedError(404, `embedding model "${String(body.model)}" not found; available: ${[...known].join(", ")}`);
     }
-    const entry = this.cfg.enabled[entryId] as EnabledLlama | EnabledLlamaRouterModel | EnabledHttp;
-    if (this.unavailable.has(entry.id)) {
-      throw new RejectedError(503, `embedding model "${publicId}" is unavailable: ${this.unavailable.get(entry.id)}`);
+    const { entry } = binding;
+    const avail = entryAvailability(entry, this.unavailable);
+    if (!avail.available) {
+      throw new RejectedError(503, `embedding model "${publicId}" is unavailable: ${avail.reason}`);
     }
     const engineKey =
       entry.adapter === "llama" ? `llama:${entry.id}` : entry.adapter === "llama-router-model" ? `runtime:${entry.runtime}` : `http:${entry.id}`;

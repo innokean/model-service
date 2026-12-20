@@ -511,10 +511,43 @@ The `endpoints` block decouples public API names from internal enabled recipe ID
 - `endpoints.upstream`: maps `/upstream/<name>/*` → `sd` runtime, standalone `llama`, or `http` IDs (acquires scheduler lease, loads engine if needed, proxies raw HTTP).
   - *Exception & migration:* `llama-router` runtimes and `llama-router-model` child entries are rejected at validation because raw passthrough supplies no child ID or router lane (`swap` or child ID). Publish a supported OpenAI operation (`endpoints.openai.chat`, `embeddings`, `stt`, or `tts`) mapped to the hosted child entry instead.
 - `endpoints.roles`: app-specific role hints (e.g., `judge`, `enhance:qwen-t2i`) advertised via `GET /api/registry`; every target must be an enabled chat-capable entry (same predicate as `endpoints.openai.chat`). `npm run setup -- check` warns when a role target has no chat alias.
-- `GET /api/registry` lists standalone `llama` entries under `profiles` and router-hosted models under `routerModels` (`id`, `runtime`, `devices`, `residency`, `chat`, `embeddings`, `context`, `unavailable`).
+- `GET /api/registry` lists standalone `llama` entries under `profiles` and router-hosted models under `routerModels` (`id`, `runtime`, `devices`, `residency`, `chat`, `embeddings`, `context`, `unavailable`), plus an additive engine-independent `operations` view (see §8.1).
 - `npm run setup -- recipes publish <entry> --chat <public-id>` (or `--embeddings|--stt|--tts|--images`) writes one `endpoints.openai.*` binding without touching `enable`; `--force` re-points an id that already maps elsewhere; `recipes unpublish <public-id>` removes it.
 - Single-step async tasks (`POST /api/tasks`) execute any enabled `sd-recipe` or `cli` recipe with durable SQLite state, idempotency keys, blob inputs/outputs, and `sessionId` eager return.
 - **Future extensibility (no breaking changes):** Multi-step server-side DAGs (`POST /api/dags`) can be added later as a purely additive module layered over `Scheduler` (which retains internal `deps?: string[]`), `Blobs`, and `Store`.
+
+### 8.1 Operation Discovery (`GET /api/registry` → `operations`)
+
+`GET /api/registry` keeps `schemaVersion: 2` and all existing top-level sections, and adds `operations` with five always-present arrays (`chat`, `embeddings`, `images`, `stt`, `tts`), ordered by the corresponding `endpoints.openai.*` table. One row is emitted per published alias per operation.
+
+```json
+{
+  "operations": {
+    "chat": [
+      { "id": "work", "target": "main-http", "roles": ["coding"], "tags": [], "available": true },
+      { "id": "review", "target": "judge-child", "roles": ["judge"], "tags": [], "available": false, "reasonCode": "runtime_unavailable", "context": 16384, "input": ["text", "image"], "loras": [] }
+    ],
+    "embeddings": [
+      { "id": "work", "target": "embed-only", "tags": [], "available": true }
+    ],
+    "images": [],
+    "stt": [],
+    "tts": []
+  }
+}
+```
+
+- **Operation-scoped identity:** A published binding is identified by `(operation, publicId)`, not by `publicId` alone. The same public ID may deliberately target different enabled entries across operations (for example `work` in `chat` vs `embeddings`, or one ID across `stt` and `tts`), and multiple aliases may target the same entry. Clients submit `id` and treat `target` as an opaque enabled entry ID.
+- **Field semantics and omission:** Omitting an optional field means unknown or inapplicable; capabilities are never inferred from engine ancestry or client defaults.
+  - Common fields: `id`, `target`, `tags` (configured order), optional nonempty `description`, `available` (known config/file availability, not residency or admission), and `reasonCode` (`"entry_unavailable"` or `"runtime_unavailable"`, omitted when available). `operations` rows and their nested `loras` never include human-readable `reason` strings, filesystem paths, device lists, or native adapter indices.
+  - `chat`: always includes `roles` (configured role keys targeting `target`, in order, attached to every chat alias; unaliased role targets stay in `endpoints.roles` only). Standalone `llama` includes `context` (`advertisedContext`), `input`, configured `tools` boolean (preserving `false`), optional `thinking: { defaultBudgetTokens }`, and `loras`. `llama-router-model` includes `context` (`ctxSize`), `input` (`["text", "image"]` when `mmproj` is configured, else `["text"]`), and `loras` (omitting `tools` and `thinking`). Generic `http` omits `context`, `input`, `tools`, `thinking`, and `loras`.
+  - `embeddings`: common fields only.
+  - `images`: common fields plus SD recipe `modes`, `maxPixels`, `maxInputImages`, and `loras`.
+  - `stt`: common fields plus `maxSeconds` when declared on a router capability (omitted for generic `http`).
+  - `tts`: common fields plus `voices`, `defaultVoice` (same fallback to `voices[0] ?? null` as legacy `audio.tts`), `maxChars`, `sampleRate`, and `streaming` when declared on a router capability (all omitted for generic `http`).
+  - `loras`: `{ id, strength, range, description?, available, reasonCode? }` with `reasonCode: "adapter_unavailable"` only when unavailable; empty array means no configured adapters.
+- **Availability precedence:** Discovery and request dispatch (including `POST /v1/chat/completions` post-grant revalidation) share one lookup order: check `unavailable.get(entry.id)` first (`"entry_unavailable"`), then `unavailable.get("runtime:" + entry.runtime)` (`"runtime_unavailable"`) for runtime-backed entries (`llama-router-model`, `sd-recipe`). A missing optional SD adapter marks only that adapter unavailable and does not disable the base recipe.
+- **Compatibility:** Existing discovery surfaces remain backward-compatible. `GET /` and `GET /api` keep `capabilities.openai` with human-readable `reason` diagnostics; `GET /openapi.json` keeps enumerating configured public IDs; `GET /v1/models` preserves legacy ordering, `modelctl clients` metadata, merged chat/embeddings rows (chat availability wins), and combined STT/TTS audio rows (first STT failure, then TTS). Legacy `GET /api/registry` sections (`profiles`, `routerModels`, `recipes`, `http`, `audio`, etc.) keep their existing fields and diagnostic strings, with `audio.stt` and `audio.tts` now also honoring runtime-only unavailability.
 
 ---
 

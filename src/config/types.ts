@@ -374,6 +374,31 @@ export interface EndpointsSpec {
   roles: Record<string, string>;
 }
 
+export type OpenAiOperation = keyof EndpointsSpec["openai"];
+
+export interface OperationEntryMap {
+  chat: EnabledLlama | EnabledLlamaRouterModel | EnabledHttp;
+  embeddings: EnabledLlama | EnabledLlamaRouterModel | EnabledHttp;
+  images: EnabledSdRecipe;
+  stt: EnabledLlamaRouterModel | EnabledHttp;
+  tts: EnabledLlamaRouterModel | EnabledHttp;
+}
+
+export interface OperationBinding<Op extends OpenAiOperation = OpenAiOperation> {
+  operation: Op;
+  id: string;
+  target: string;
+  entry: OperationEntryMap[Op];
+}
+
+export type AvailabilityReasonCode = "entry_unavailable" | "runtime_unavailable";
+
+export interface EntryAvailability {
+  available: boolean;
+  reason?: string;
+  reasonCode?: AvailabilityReasonCode;
+}
+
 export interface Requirement extends ResolvedFile {
   selections: string[];
   links: string[];
