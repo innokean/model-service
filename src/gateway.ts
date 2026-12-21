@@ -247,6 +247,8 @@ export class Gateway {
           capabilities,
           ...meta,
           name: publicId,
+          ...(e.context !== undefined ? { context_length: e.context } : {}),
+          ...(e.input ? { input_modalities: [...e.input] } : {}),
           available,
           ...(why ? { reason: why } : {}),
         });

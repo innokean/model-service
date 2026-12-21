@@ -146,7 +146,12 @@ export function operationsView(
           loras: operationLoraView(entry, unavailable),
         };
       }
-      return { ...base, roles: rowRoles };
+      return {
+        ...base,
+        roles: rowRoles,
+        ...(entry.context !== undefined ? { context: entry.context } : {}),
+        ...(entry.input ? { input: [...entry.input] } : {}),
+      };
     }),
     embeddings: listOperationBindings(cfg, "embeddings").map(({ id, target, entry }) =>
       baseOperationRow(id, target, entry, unavailable),

@@ -134,7 +134,7 @@ Explore the live server at any time without reading source code:
 
 Give agent clients [AGENTS.client.md](AGENTS.client.md) so they discover the API cleanly and send a consistent per-session `X-Client-Id`. To isolate multiple instances of the same harness while letting each instance's child tools share its lock, launch each instance with a unique `MODEL_SERVICE_CLIENT_ID` (for example `MODEL_SERVICE_CLIENT_ID="opencode-$$" exec opencode "$@"`) and configure the provider's custom headers to send `X-Client-Id` from that variable.
 
-`npm run modelctl -- clients` prints ready-made Hermes, pi, and OpenCode provider blocks from the live `GET /v1/models` list (chat-capable models only, with their descriptions).
+`npm run modelctl -- clients` prints ready-made Hermes, pi, and OpenCode provider blocks from the live `GET /v1/models` list (chat-capable models only, with their descriptions). Each model's `context` window and `input` modalities come from its recipe; an `http` recipe should declare both, or the blocks assume a modest text-only window. The OpenCode block adds an `<id>:interactive` consult entry only for models that are not served by a generic HTTP engine, which receives the model string unchanged; for those it prints a note to send `X-Priority: interactive` with the exact id instead.
 
 ### Multiple models in OpenCode
 

@@ -332,6 +332,10 @@ export interface EnabledHttp extends EntryMeta {
   isolation: IsolationSpec;
   health: { path: string; expectStatus: number; timeoutMs: number };
   protocols: HttpProtocol[];
+  /** Context window in tokens, declared for discovery when the engine's command fixes it. */
+  context?: number;
+  /** Accepted input modalities; omitted when the recipe does not declare them (unknown). */
+  input?: ("text" | "image")[];
   readyTimeoutMs: number;
 }
 

@@ -1,3 +1,5 @@
+import { resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import { loadConfig } from "./config/loader.ts";
 import { configPath } from "./config/paths.ts";
 
@@ -12,21 +14,7 @@ import { configPath } from "./config/paths.ts";
  *   npm run modelctl -- clients [base-url]
  */
 
-const cfg = loadConfig(configPath());
-const local = `http://127.0.0.1:${cfg.listen.port}`;
-const [cmd, arg, flag] = process.argv.slice(2);
-
-async function post(path: string, body: unknown) {
-  const r = await fetch(local + path, {
-    method: "POST",
-    headers: { "Content-Type": "application/json", "X-Client-Id": "modelctl" },
-    body: JSON.stringify(body),
-  });
-  process.stdout.write(`${r.status} ${await r.text()}\n`);
-  if (!r.ok) process.exitCode = 1;
-}
-
-interface ModelInfo {
+export interface ModelInfo {
   id: string;
   name?: string;
   description?: string;
@@ -36,12 +24,16 @@ interface ModelInfo {
   thinking?: unknown;
 }
 
-async function clients(base: string) {
-  const models = (((await (await fetch(`${local}/v1/models`, { headers: { "X-Client-Id": "modelctl" } })).json()) as { data: ModelInfo[] }).data ?? []).filter(
-    (m) => m.capabilities?.includes("chat"),
-  );
+/**
+ * Hermes, pi, and OpenCode provider blocks for the chat models of `GET /v1/models`.
+ *
+ * `httpChat` names the public ids that model-service forwards to a generic HTTP engine. Such a server
+ * receives the `model` string unchanged and may reject a `:interactive` suffix, so those models get no
+ * consult entry: `X-Priority: interactive` with the exact id requests that priority instead.
+ */
+export function clientConfigs(base: string, models: ModelInfo[], httpChat: ReadonlySet<string>): string {
   const firstModel = models[0]?.id ?? "qwen3.8-27b";
-  // http passthrough entries do not advertise a context length; assume a modest window for them.
+  // A recipe that declares no context gets a modest window; an HTTP engine's own may be far larger.
   const ctx = (m: ModelInfo) => m.context_length ?? 32768;
   const hermes = `# hermes: ~/.hermes/config.yaml
 model:
@@ -79,6 +71,7 @@ model:
     limit: { context: ctx(m), output: ctx(m) >= 65536 ? 16384 : 8192 },
     attachment: (m.input_modalities ?? []).includes("image"),
   });
+  const passthrough = models.slice(1).filter((m) => httpChat.has(m.id));
   const opencode = {
     $schema: "https://opencode.ai/config.json",
     provider: {
@@ -88,45 +81,97 @@ model:
         options: { baseURL: `${base}/v1`, timeout: false, headers: { "X-Client-Id": "opencode" } },
         models: Object.fromEntries([
           ...models.map((m) => [m.id, ocModel(m)]),
-          ...models.slice(1).map((m) => [`${m.id}:interactive`, ocModel(m, " (consult)")]),
+          ...models
+            .slice(1)
+            .filter((m) => !httpChat.has(m.id))
+            .map((m) => [`${m.id}:interactive`, ocModel(m, " (consult)")]),
         ]),
       },
     },
   };
   const descriptions = models.filter((m) => m.description).map((m) => `#   ${m.id}: ${m.description}`);
+  const consultNote = passthrough.length
+    ? `# consults on ${passthrough.map((m) => m.id).join(", ")}: send X-Priority: interactive with the exact id; HTTP servers may reject a :interactive suffix\n`
+    : "";
 
-  process.stdout.write(
-    `${hermes}\n\n# pi: ~/.pi/agent/models.json\n${JSON.stringify(pi, null, 2)}\n\n# opencode: ~/.config/opencode/opencode.jsonc\n${descriptions.length ? `# models:\n${descriptions.join("\n")}\n` : ""}${JSON.stringify(opencode, null, 2)}\n`,
-  );
+  return `${hermes}\n\n# pi: ~/.pi/agent/models.json\n${JSON.stringify(pi, null, 2)}\n\n# opencode: ~/.config/opencode/opencode.jsonc\n${descriptions.length ? `# models:\n${descriptions.join("\n")}\n` : ""}${consultNote}${JSON.stringify(opencode, null, 2)}\n`;
 }
 
-switch (cmd) {
-  case "status":
-    process.stdout.write(JSON.stringify(await (await fetch(`${local}/api/status`, { headers: { "X-Client-Id": "modelctl" } })).json(), null, 2) + "\n");
-    break;
-  case "registry":
-    process.stdout.write(JSON.stringify(await (await fetch(`${local}/api/registry`, { headers: { "X-Client-Id": "modelctl" } })).json(), null, 2) + "\n");
-    break;
-  case "pins":
-    process.stdout.write(JSON.stringify(await (await fetch(`${local}/api/pins`, { headers: { "X-Client-Id": "modelctl" } })).json(), null, 2) + "\n");
-    break;
-  case "drain":
-  case "resume":
-    await post(`/admin/${cmd}`, { device: arg ?? "gpu0" });
-    break;
-  case "release":
-    await post("/admin/release", { force: arg === "--force" || flag === "--force" });
-    break;
-  case "reload":
-    await post("/admin/reload", {});
-    break;
-  case "shutdown":
-    await post("/admin/shutdown", {});
-    break;
-  case "clients":
-    await clients(arg ?? local);
-    break;
-  default:
-    process.stderr.write("usage: modelctl status | registry | pins | drain <device> | resume <device> | release [--force] | reload | shutdown | clients [base-url]\n");
-    process.exitCode = 2;
+/** Public ids whose chat requests go to a generic HTTP engine; the model list alone cannot say which they are. */
+export function httpChatIds(registry: { http: { id: string }[]; operations: { chat: { id: string; target: string }[] } }): Set<string> {
+  const httpEntries = new Set(registry.http.map((h) => h.id));
+  return new Set(registry.operations.chat.filter((c) => httpEntries.has(c.target)).map((c) => c.id));
+}
+
+/** One GET against the service; an error status is reported as such instead of being read as payload. */
+const getFrom = (local: string) => async (path: string): Promise<unknown> => {
+  const r = await fetch(`${local}${path}`, { headers: { "X-Client-Id": "modelctl" } });
+  if (!r.ok) throw new Error(`${path} answered HTTP ${r.status}: ${(await r.text()).slice(0, 200)}`);
+  return r.json();
+};
+
+export async function chatModels(local: string): Promise<{ models: ModelInfo[]; httpChat: Set<string> }> {
+  const get = getFrom(local);
+  const list = (await get("/v1/models")) as { data?: ModelInfo[] };
+  const registry = (await get("/api/registry")) as Parameters<typeof httpChatIds>[0];
+  return {
+    models: (list.data ?? []).filter((m) => m.capabilities?.includes("chat")),
+    httpChat: httpChatIds(registry),
+  };
+}
+
+async function main() {
+  const cfg = loadConfig(configPath());
+  const local = `http://127.0.0.1:${cfg.listen.port}`;
+  const [cmd, arg, flag] = process.argv.slice(2);
+  const get = getFrom(local);
+  const post = async (path: string, body: unknown) => {
+    const r = await fetch(local + path, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Client-Id": "modelctl" },
+      body: JSON.stringify(body),
+    });
+    process.stdout.write(`${r.status} ${await r.text()}\n`);
+    if (!r.ok) process.exitCode = 1;
+  };
+
+  switch (cmd) {
+    case "status":
+      process.stdout.write(JSON.stringify(await get("/api/status"), null, 2) + "\n");
+      break;
+    case "registry":
+      process.stdout.write(JSON.stringify(await get("/api/registry"), null, 2) + "\n");
+      break;
+    case "pins":
+      process.stdout.write(JSON.stringify(await get("/api/pins"), null, 2) + "\n");
+      break;
+    case "drain":
+    case "resume":
+      await post(`/admin/${cmd}`, { device: arg ?? "gpu0" });
+      break;
+    case "release":
+      await post("/admin/release", { force: arg === "--force" || flag === "--force" });
+      break;
+    case "reload":
+      await post("/admin/reload", {});
+      break;
+    case "shutdown":
+      await post("/admin/shutdown", {});
+      break;
+    case "clients": {
+      const { models, httpChat } = await chatModels(local);
+      process.stdout.write(clientConfigs(arg ?? local, models, httpChat));
+      break;
+    }
+    default:
+      process.stderr.write("usage: modelctl status | registry | pins | drain <device> | resume <device> | release [--force] | reload | shutdown | clients [base-url]\n");
+      process.exitCode = 2;
+  }
+}
+
+if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  main().catch((e: unknown) => {
+    console.error(`modelctl: ${(e as Error).message}`);
+    process.exitCode = 1;
+  });
 }

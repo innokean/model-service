@@ -467,6 +467,50 @@ describe("Change B: operation bindings and discovery projections", () => {
     });
   });
 
+  it("advertises the context and inputs an HTTP recipe declares on its operation row and legacy model row", () => {
+    withTmpFixture((dir) => {
+      writeFileSync(
+        join(dir, "recipes/t/http-declared.json"),
+        JSON.stringify({
+          adapter: "http",
+          binary: "fake-http",
+          description: "Declared HTTP chat",
+          files: { weights: "/tmp/http.bin" },
+          command: ["--port", "{port}"],
+          health: { path: "/health", expectStatus: 200 },
+          protocols: ["upstream", "openai-chat"],
+          context: 262144,
+          input: ["text", "image"],
+        }),
+      );
+      const cfg = buildConfig(dir, (raw) => {
+        raw.enable["http-declared"] = { recipe: "t/http-declared", devices: ["gpu0"] };
+        raw.endpoints.openai.chat = { plain: "main-http", declared: "http-declared" };
+      });
+
+      assert.deepEqual(operationsView(cfg, new Map()).chat, [
+        { id: "plain", target: "main-http", description: "Generic HTTP server", tags: ["http-tag"], available: true, roles: [] },
+        {
+          id: "declared",
+          target: "http-declared",
+          description: "Declared HTTP chat",
+          tags: [],
+          available: true,
+          roles: [],
+          context: 262144,
+          input: ["text", "image"],
+        },
+      ]);
+      assert.deepEqual(
+        legacyModels(cfg, new Map()).data.map((m) => [m.id, m.context_length ?? null, m.input_modalities ?? null]),
+        [
+          ["plain", null, null],
+          ["declared", 262144, ["text", "image"]],
+        ],
+      );
+    });
+  });
+
   it("projects exact capability fields and omits unknown/inapplicable fields across standalone, router, HTTP, and SD entries", () => {
     withTmpFixture((dir) => {
       const cfg = buildConfig(dir, (raw) => {

@@ -260,6 +260,46 @@ describe("v2 config loader", () => {
     assert.deepEqual(cliCmd, ["-i", "/data/blobs/ab/abcd", "-o", "/tmp/work-1/out.png", "-s", "4", "-m", "/opt/models/local"]);
   });
 
+  it("lets an http recipe declare the context and inputs its engine serves, and rejects bad declarations", () => {
+    const tmp = mkdtempSync(join(tmpdir(), "ms-http-meta-"));
+    try {
+      mkdirSync(join(tmp, "recipes/t"), { recursive: true });
+      const recipe = join(tmp, "recipes/t/chat.json");
+      const base = {
+        adapter: "http",
+        binary: "whisper-server",
+        command: ["--port", "{port}"],
+        health: { path: "/health", expectStatus: 200 },
+        protocols: ["openai-chat"],
+      };
+      const load = () => {
+        const h = baseHost() as Record<string, unknown>;
+        h.recipeDirs = [join(tmp, "recipes"), "recipes"];
+        (h.enable as Record<string, unknown>).chat = { recipe: "t/chat", devices: ["cpu"] };
+        const eps = h.endpoints as { openai: { chat: Record<string, string> } };
+        eps.openai.chat = { ...eps.openai.chat, chat: "chat" };
+        return parseHostConfig(h, "http-meta.json", { rootDir: repoRoot }).enabled.chat as EnabledHttp;
+      };
+
+      writeFileSync(recipe, JSON.stringify(base));
+      assert.equal("context" in load(), false, "an undeclared context stays unknown");
+      assert.equal("input" in load(), false, "undeclared inputs stay unknown");
+
+      writeFileSync(recipe, JSON.stringify({ ...base, context: 262144, input: ["text", "image"] }));
+      assert.equal(load().context, 262144);
+      assert.deepEqual(load().input, ["text", "image"]);
+
+      writeFileSync(recipe, JSON.stringify({ ...base, context: 0 }));
+      assert.throws(load, /recipe t\/chat\.context: expected an integer >= 512/);
+      writeFileSync(recipe, JSON.stringify({ ...base, input: ["text", "video"] }));
+      assert.throws(load, /recipe t\/chat\.input: only "text" and "image"/);
+      writeFileSync(recipe, JSON.stringify({ ...base, input: [] }));
+      assert.throws(load, /recipe t\/chat\.input: expected at least "text"/);
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
   it("rejects invalid schema versions, unknown keys, owned flags, bad slot configs, and missing container blocks", () => {
     assert.throws(() => parseHostConfig({ ...baseHost(), schemaVersion: 1 }, "bad.json", { rootDir: repoRoot }), ConfigError);
     assert.throws(() => parseHostConfig({ ...baseHost(), extraTypo: true }, "bad.json", { rootDir: repoRoot }), ConfigError);

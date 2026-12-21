@@ -1755,6 +1755,8 @@ export function parseHostConfig(
           "env",
           "health",
           "protocols",
+          "context",
+          "input",
           "readyTimeoutMs",
           "requires",
         ]),
@@ -1811,6 +1813,17 @@ export function parseHostConfig(
           throw new ConfigError(
             `recipe ${recipeId}.protocols: unknown protocol "${p}"`,
           );
+      // The engine's own command decides its context and accepted inputs; a recipe may declare
+      // what they are for discovery. Undeclared stays unknown rather than defaulted.
+      const context = optInt(rec, "context", `recipe ${recipeId}`, 512);
+      const input =
+        rec.input === undefined || rec.input === null
+          ? undefined
+          : (strArr(rec, "input", `recipe ${recipeId}`) as ("text" | "image")[]);
+      if (input?.some((x) => x !== "text" && x !== "image"))
+        throw new ConfigError(`recipe ${recipeId}.input: only "text" and "image"`);
+      if (input !== undefined && !input.length)
+        throw new ConfigError(`recipe ${recipeId}.input: expected at least "text"`);
       const command =
         eo.command !== undefined
           ? strArr(eo, "command", at)
@@ -1859,6 +1872,8 @@ export function parseHostConfig(
           ),
         },
         protocols: protocols as HttpProtocol[],
+        ...(context !== undefined ? { context } : {}),
+        ...(input ? { input } : {}),
         readyTimeoutMs: int(
           eo,
           "readyTimeoutMs",
